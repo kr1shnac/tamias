@@ -445,18 +445,164 @@ async def test_shadow_mode_switch_names_the_configured_cheap_model(
     assert forwarded_body(response.json()["echo"])["model"] == "gpt-mock"
 
 
-async def test_active_mode_is_rejected_for_public_alpha(
+async def test_active_mode_is_the_only_mode_that_rewrites_the_model(
     upstream: FastAPI, store: FakeStore, sheet: PriceSheet
 ) -> None:
-    with pytest.raises(ValueError, match="active routing is disabled"):
-        proxy.create_app(
-            UPSTREAM_URL,
-            store,
-            sheet,
-            "active",
-            config=RouterConfig(cheap_model="gpt-cheap", strong_model="gpt-mock", min_gap=0),
-            transport=StreamingASGITransport(upstream),
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet,
+        "active",
+        config=RouterConfig(cheap_model="gpt-cheap", strong_model="gpt-mock", min_gap=0),
+        transport=StreamingASGITransport(upstream),
+    )
+    body = {
+        "model": "gpt-mock",
+        "messages": [
+            {"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "read"}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "file body"},
+        ],
+    }
+    async with as_client(app) as active_client:
+        response = await active_client.post(
+            "/v1/chat/completions", content=json.dumps(body).encode(), headers=JSON_HEADERS
         )
+
+    assert store.last["decision"].persisted_only is False
+    assert forwarded_body(response.json()["echo"])["model"] == "gpt-cheap"
+
+
+async def test_active_task_routing_sends_a_weak_user_turn_to_the_cheap_model(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet
+) -> None:
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet,
+        "active",
+        config=RouterConfig(
+            cheap_model="gpt-cheap",
+            strong_model="gpt-mock",
+            min_gap=0,
+            task_routing=True,
+            weak_terms=frozenset({"typo"}),
+        ),
+        transport=StreamingASGITransport(upstream),
+    )
+    body = {"model": "gpt-mock", "messages": [{"role": "user", "content": "fix a typo"}]}
+    headers = {**JSON_HEADERS, "x-tamias-session": "task-routing-active"}
+    async with as_client(app) as active_client:
+        response = await active_client.post(
+            "/v1/chat/completions", content=json.dumps(body).encode(), headers=headers
+        )
+
+    assert forwarded_body(response.json()["echo"])["model"] == "gpt-cheap"
+    assert store.last["decision"].action == "SWITCH"
+    assert store.last["model_requested"] == "gpt-mock"
+    assert store.last["model_used"] == "gpt-cheap"
+    assert store.last["model_used"] != store.last["model_requested"]
+
+
+async def test_active_routing_switches_easy_tasks_and_keeps_hard_tasks(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet
+) -> None:
+    """One active session: easy read/shell work runs cheap, edit/error stays strong."""
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet,
+        "active",
+        config=RouterConfig(cheap_model="gpt-cheap", strong_model="gpt-mock", min_gap=0),
+        transport=StreamingASGITransport(upstream),
+    )
+
+    def turn(call_id: str, tool: str, result: str) -> dict[str, Any]:
+        return {
+            "model": "gpt-mock",
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": tool}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": result},
+            ],
+        }
+
+    tasks = [
+        turn("1", "read_file", "contents of main.py"),
+        turn("2", "bash", "build ok"),
+        turn("3", "edit_file", "patched main.py"),
+        turn("4", "bash", "Traceback: boom"),
+    ]
+    headers = {**JSON_HEADERS, "x-tamias-session": "difficulty-task"}
+
+    ran: list[Any] = []
+    async with as_client(app) as active_client:
+        for task in tasks:
+            response = await active_client.post(
+                "/v1/chat/completions", content=json.dumps(task).encode(), headers=headers
+            )
+            ran.append(forwarded_body(response.json()["echo"])["model"])
+
+    # The upstream actually ran the cheap model for the easy work, and stayed on
+    # the requested strong model for the edit and the failed tool.
+    assert ran == ["gpt-cheap", "gpt-cheap", "gpt-mock", "gpt-mock"]
+    actions = [row["decision"].action for row in store.rows]
+    used = [row["model_used"] for row in store.rows]
+    assert actions == ["SWITCH", "SWITCH", "STAY", "STAY"]
+    assert used == ["gpt-cheap", "gpt-cheap", "gpt-mock", "gpt-mock"]
+
+
+async def test_active_task_routing_returns_to_strong_on_hard_and_error_turns(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet
+) -> None:
+    """Task routing pulls a cheap session back to the strong model.
+
+    An easy read sends the session to the cheap model; the next failed or hard
+    tool turn switches it back to strong -- again and again, end to end through
+    the real proxy.
+    """
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet,
+        "active",
+        config=RouterConfig(
+            cheap_model="gpt-cheap",
+            strong_model="gpt-mock",
+            min_gap=0,
+            task_routing=True,
+        ),
+        transport=StreamingASGITransport(upstream),
+    )
+
+    def turn(call_id: str, tool: str, result: str) -> dict[str, Any]:
+        return {
+            "model": "gpt-mock",
+            "messages": [
+                {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": tool}}]},
+                {"role": "tool", "tool_call_id": call_id, "content": result},
+            ],
+        }
+
+    tasks = [
+        turn("1", "read_file", "contents of main.py"),
+        turn("2", "bash", "Traceback: boom"),
+        turn("3", "read_file", "more contents"),
+        turn("4", "edit_file", "patched main.py"),
+    ]
+    headers = {**JSON_HEADERS, "x-tamias-session": "return-to-strong"}
+
+    ran: list[Any] = []
+    async with as_client(app) as active_client:
+        for task in tasks:
+            response = await active_client.post(
+                "/v1/chat/completions", content=json.dumps(task).encode(), headers=headers
+            )
+            ran.append(forwarded_body(response.json()["echo"])["model"])
+
+    assert ran == ["gpt-cheap", "gpt-mock", "gpt-cheap", "gpt-mock"]
+    actions = [row["decision"].action for row in store.rows]
+    used = [row["model_used"] for row in store.rows]
+    assert actions == ["SWITCH", "SWITCH", "SWITCH", "SWITCH"]
+    assert used == ["gpt-cheap", "gpt-mock", "gpt-cheap", "gpt-mock"]
 
 
 async def test_router_off_records_a_stay_and_never_asks_the_router(

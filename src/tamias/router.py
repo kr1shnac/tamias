@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any
 
+from tamias import difficulty
 from tamias.types import Decision, SessionState, ToolClass
 
 EASY_TOOLS: frozenset[str] = frozenset({"shell", "bash", "read", "grep", "ls", "glob"})
@@ -98,18 +99,41 @@ class RouterConfig:
     families, ``error_markers`` are the substrings that make a tool result a
     failure (None means "profile default"), and ``big_output_chars`` caps how
     large a shell result may be and still be easy (None means no cap).
+
+    ``task_routing`` opts into two-way prompt routing: when it is on, a
+    trailing user turn is classified against ``strong_terms`` and
+    ``weak_terms`` and may SWITCH to ``strong_model`` or ``cheap_model``.
+    With it off (the default) a user turn always STAYs, exactly as before.
+
+    ``binary_task_routing`` (only meaningful with ``task_routing`` on) forces
+    every user turn to ``strong`` or ``weak``: when the term search finds
+    nothing, :func:`tamias.difficulty.classify_difficulty` decides from a small
+    heuristic instead of returning ``unknown`` and leaving the model alone.
+
+    ``middle_model`` (with ``task_routing`` on) turns routing three-way: a
+    trailing user turn is classified by
+    :func:`tamias.difficulty.classify_tier` into ``strong`` (``strong_model``),
+    ``middle`` (``middle_model``) or ``weak`` (``cheap_model``), matched against
+    ``strong_terms``, ``weak_terms`` and ``middle_terms``.  It takes precedence
+    over ``binary_task_routing``.  Leave it empty for the two-way behaviour.
     """
 
     easy_tools: frozenset[str] = EASY_TOOLS
     cheap_model: str = ""
     strong_model: str = ""
     min_gap: int = 3
+    task_routing: bool = False
+    binary_task_routing: bool = False
+    strong_terms: frozenset[str] = frozenset()
+    weak_terms: frozenset[str] = frozenset()
     profile: str = "generic"
     edit_tools: frozenset[str] = frozenset()
     shell_tools: frozenset[str] = frozenset()
     error_markers: tuple[str, ...] | None = None
     big_output_chars: int | None = None
     effort_policy: bool = False
+    middle_model: str = ""
+    middle_terms: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if self.profile not in ("generic", "legacy"):
@@ -119,6 +143,9 @@ class RouterConfig:
         object.__setattr__(self, "easy_tools", frozenset(self.easy_tools))
         object.__setattr__(self, "edit_tools", frozenset(self.edit_tools))
         object.__setattr__(self, "shell_tools", frozenset(self.shell_tools))
+        object.__setattr__(self, "strong_terms", frozenset(self.strong_terms))
+        object.__setattr__(self, "weak_terms", frozenset(self.weak_terms))
+        object.__setattr__(self, "middle_terms", frozenset(self.middle_terms))
         if self.error_markers is None:
             default_markers = ERROR_MARKERS if self.profile == "legacy" else GENERIC_ERROR_MARKERS
             object.__setattr__(self, "error_markers", default_markers)
@@ -203,6 +230,101 @@ def _is_easy(tool: str, config: RouterConfig) -> bool:
     return _tool_class(tool, config) in ("read", "shell")
 
 
+def _decide_task(
+    last: dict[str, Any],
+    state: SessionState,
+    config: RouterConfig,
+    requested_model: Any,
+) -> Decision:
+    """Prompt routing for a trailing user turn (two- or three-way).
+
+    The latest user text is classified by :func:`tamias.difficulty.classify_task`
+    against ``config.strong_terms`` and ``config.weak_terms`` (falling back to
+    the classifier's default vocabulary when a set is empty).  A strong turn
+    targets ``config.strong_model`` and a weak one ``config.cheap_model``; an
+    unknown one STAYs.  When ``config.middle_model`` is set the turn is
+    classified three-way by :func:`tamias.difficulty.classify_tier` and an
+    everyday turn targets ``config.middle_model``; when
+    ``config.binary_task_routing`` is set, a two-way classifier that never
+    returns ``unknown`` is used instead.
+
+    A target that is unset or already in use STAYs, and a switch must clear
+    ``config.min_gap`` requests since the last switch.  No branch copies any of
+    the prompt text into the reason.
+    """
+    strong_terms = config.strong_terms or difficulty.DEFAULT_STRONG_TERMS
+    weak_terms = config.weak_terms or difficulty.DEFAULT_WEAK_TERMS
+    middle_terms = config.middle_terms or difficulty.DEFAULT_MIDDLE_TERMS
+    text = _text_of(last.get("content"))
+    if config.middle_model:
+        task = difficulty.classify_tier(text, strong_terms, weak_terms, middle_terms)
+    elif config.binary_task_routing:
+        task = difficulty.classify_difficulty(text, strong_terms, weak_terms)
+    else:
+        task = difficulty.classify_task(text, strong_terms, weak_terms)
+    targets = {
+        "strong": (config.strong_model, "strong task: no strong model configured"),
+        "middle": (config.middle_model, "middle task: no middle model configured"),
+        "weak": (config.cheap_model, "weak task: no cheap model configured"),
+    }
+    if task not in targets:
+        return _stay(
+            "task routing: unknown task, keep "
+            + (
+                requested_model
+                if isinstance(requested_model, str) and requested_model
+                else "model"
+            )
+        )
+    target, missing = targets[task]
+    if not target:
+        return _stay(missing)
+    if state.current_model == target:
+        if isinstance(requested_model, str) and requested_model == target:
+            return _stay(f"task routing: already on {target}")
+        # The session already runs the target model, but this request names a
+        # different one.  A STAY would forward that model untouched, silently
+        # undoing the routing on every turn whose prompt matches the session's
+        # current model, so rewrite it back to the target instead.
+        return Decision(action="SWITCH", target_model=target, reason=f"task routing: {task} task")
+    gap = state.request_index - (state.last_switch_index or 0)
+    if gap < config.min_gap:
+        return _stay(
+            f"task routing: hysteresis {gap} of {config.min_gap} requests since last switch"
+        )
+    return Decision(action="SWITCH", target_model=target, reason=f"task routing: {task} task")
+
+
+def _strong_return(
+    config: RouterConfig,
+    state: SessionState,
+    base: str,
+    reason: str,
+) -> Decision:
+    """Go back to the strong model when a hard turn arrives on the cheap one.
+
+    Only ``task_routing`` turns this on.  When it is off, the session is not on
+    the cheap model, no strong model is configured, or both models are the same,
+    the decision is the plain ``base`` STAY -- exactly the behaviour before this
+    rule existed.  Otherwise the switch needs ``config.min_gap`` requests since
+    the last switch, so a hard turn immediately after joining the cheap model
+    stays put rather than flapping back.
+    """
+    if (
+        not config.task_routing
+        or state.current_model != config.cheap_model
+        or not config.strong_model
+        or config.strong_model == config.cheap_model
+    ):
+        return _stay(base)
+    gap = state.request_index - (state.last_switch_index or 0)
+    if gap < config.min_gap:
+        return _stay(
+            f"{reason}: hysteresis {gap} of {config.min_gap} requests since last switch"
+        )
+    return Decision(action="SWITCH", target_model=config.strong_model, reason=reason)
+
+
 def decide(
     body: dict[str, Any],
     state: SessionState,
@@ -212,14 +334,21 @@ def decide(
 
     Rules, evaluated in order:
 
-    1. a trailing ``user`` message means the agent is planning -> STAY;
-    2. a trailing ``tool`` message carrying an error marker -> STAY;
+    1. a trailing ``user`` message means the agent is planning -> STAY, unless
+       ``config.task_routing`` is on, when the turn is classified and may SWITCH
+       to the strong or cheap model (``strong_terms`` -> strong, ``weak_terms``
+       -> cheap, unknown -> STAY);
+    2. a trailing ``tool`` message carrying an error marker -> SWITCH back to
+       ``config.strong_model`` when ``config.task_routing`` is on and the
+       session is on the cheap model (subject to ``config.min_gap``), else STAY;
     3. a trailing ``tool`` message whose shell output is over
        ``config.big_output_chars`` -> STAY;
     4. a trailing ``tool`` message from an easy tool -- under ``generic`` that
        is any read- or shell-family name -- with enough requests since the
        last switch -> SWITCH to ``config.cheap_model``;
-    5. anything else -> STAY.
+    5. a trailing ``tool`` message from a hard tool (edit family or unknown)
+       -> SWITCH back to ``config.strong_model`` on rule 2's terms;
+    6. anything else -> STAY.
     """
     messages = body.get("messages")
     if not isinstance(messages, list):
@@ -230,16 +359,25 @@ def decide(
     requested_model = body.get("model")
     role = last.get("role")
 
-    # Rule 1: the user is talking; nothing about the last turn is routable.
+    # Rule 1: the user is talking.  By default nothing about the last turn is
+    # routable; opt-in task routing may still choose a model for the turn.
     if role == "user":
-        decision = _stay("user turn: planning")
+        if config.task_routing:
+            decision = _decide_task(last, state, config, requested_model)
+        else:
+            decision = _stay("user turn: planning")
 
     elif role == "tool":
         # Rule 2: a failed tool call is exactly what needs the strong model.
         text = _text_of(last.get("content"))
         markers = config.error_markers if config.error_markers is not None else ERROR_MARKERS
         if any(marker in text for marker in markers):
-            decision = _stay("tool error: needs strong model")
+            decision = _strong_return(
+                config,
+                state,
+                base="tool error: needs strong model",
+                reason="tool error: needs strong model",
+            )
         else:
             # Rule 3: cheap mechanical work.
             tool = _tool_name(messages, last)
@@ -270,7 +408,12 @@ def decide(
                             f"hysteresis: {gap} of {config.min_gap} requests since last switch"
                         )
                 else:
-                    decision = _stay(f"no rule matched: keep {requested_model}")
+                    decision = _strong_return(
+                        config,
+                        state,
+                        base=f"no rule matched: keep {requested_model}",
+                        reason=f"hard tool: {tool}",
+                    )
             else:
                 decision = _stay(f"no rule matched: keep {requested_model}")
     else:

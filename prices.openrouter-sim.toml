@@ -38,3 +38,11 @@ input = 0.25
 output = 1.25
 cached_input = 0.03
 cache_write = 0.0
+
+# The everyday model between the two, so a three-way routing rehearsal has a
+# middle row.  Also invented.
+["nvidia/nemotron-3-super-120b-a12b:free"]
+input = 1.0
+output = 5.0
+cached_input = 0.10
+cache_write = 0.0

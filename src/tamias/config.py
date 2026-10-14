@@ -47,12 +47,14 @@ CONFIG_KEYS = (
     "db",
     "router_mode",
     "cheap_model",
+    "middle_model",
     "strong_model",
     "effort_style",
     "host",
     "port",
     "min_gap",
     "inject_usage",
+    "task_routing",
 )
 
 
@@ -71,12 +73,14 @@ class Config:
     db: str | None = None
     router_mode: str | None = None
     cheap_model: str | None = None
+    middle_model: str | None = None
     strong_model: str | None = None
     effort_style: str | None = None
     host: str | None = None
     port: int | None = None
     min_gap: int | None = None
     inject_usage: bool | None = None
+    task_routing: bool | None = None
 
     def resolved_upstream(self) -> str | None:
         """The upstream from this file: explicit URL, else the provider preset."""
@@ -104,7 +108,8 @@ def default_config_path(env: dict[str, str] | None = None) -> Path:
     override = env.get(CONFIG_ENV_VAR)
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".tamias" / "config.toml"
+    home = env.get("HOME")
+    return (Path(home) if home else Path.home()) / ".tamias" / "config.toml"
 
 
 def _coerce(key: str, value: object) -> object:
@@ -112,9 +117,9 @@ def _coerce(key: str, value: object) -> object:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ConfigError(f"{key!r} must be an integer")
         return value
-    if key == "inject_usage":
+    if key in ("inject_usage", "task_routing"):
         if not isinstance(value, bool):
-            raise ConfigError("'inject_usage' must be true or false")
+            raise ConfigError(f"'{key}' must be true or false")
         return value
     if not isinstance(value, str):
         raise ConfigError(f"{key!r} must be a string")

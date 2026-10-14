@@ -110,6 +110,8 @@ def log(
     model_used: str = "gpt-4o",
     model_requested: str = "gpt-4o",
     price_sheet: str | None = None,
+    target_model: str | None = None,
+    router_mode: str | None = None,
 ) -> None:
     store = Store(db)
     store.log_request(
@@ -125,9 +127,10 @@ def log(
         ),
         latency_ms=120,
         status="200",
-        decision=Decision(action=action, target_model=None, reason="test"),
+        decision=Decision(action=action, target_model=target_model, reason="test"),
         price_sheet=price_sheet,
         price_simulated=False if price_sheet is not None else None,
+        router_mode=router_mode,
     )
     store.close()
 
@@ -194,6 +197,98 @@ def test_report_counts_requests_shadow_would_have_switched(
     log(db, SMALL, SMALL_ON_STRONG, "SWITCH")
     _, out = run(capsys, db, write_prices(tmp_path))
     assert "requests shadow mode would have switched: 2" in out
+
+
+def test_report_splits_switches_by_direction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A recorded target model splits the switches into cheap and strong.
+
+    The sheet's cheapest model (local-model) is the assumed cheap target, so a
+    SWITCH naming it is a switch to cheap and a SWITCH naming anything else is a
+    switch back to strong.
+    """
+    db = str(tmp_path / "log.db")
+    log(db, BIG, BIG_ON_STRONG, "SWITCH", target_model="local-model")
+    log(db, BIG, BIG_ON_STRONG, "SWITCH", target_model="local-model")
+    log(db, SMALL, SMALL_ON_CHEAP, "SWITCH", model_used="local-model", target_model="gpt-4o")
+    _, out = run(capsys, db, write_prices(tmp_path))
+    assert "requests shadow mode would have switched: 3" in out
+    assert "requests shadow mode would have switched to the cheap model: 2" in out
+    assert "requests shadow mode would have switched back to the strong model: 1" in out
+    assert "unknown direction" not in out
+
+
+def test_report_active_mode_splits_routed_requests_by_direction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Active mode reports what was routed where, not the total as "to cheap"."""
+    db = str(tmp_path / "log.db")
+    log(
+        db,
+        BIG,
+        BIG_ON_CHEAP,
+        "SWITCH",
+        model_used="local-model",
+        model_requested="gpt-4o",
+        target_model="local-model",
+        router_mode="active",
+    )
+    log(
+        db,
+        SMALL,
+        SMALL_ON_STRONG,
+        "SWITCH",
+        model_used="gpt-4o",
+        model_requested="local-model",
+        target_model="gpt-4o",
+        router_mode="active",
+    )
+    log(db, SMALL, SMALL_ON_STRONG, "STAY", router_mode="active")
+    _, out = run(capsys, db, write_prices(tmp_path))
+    assert "requests routed to the cheap model: 1" in out
+    assert "requests routed back to the strong model: 1" in out
+
+
+def test_report_switch_direction_is_unknown_without_a_recorded_target(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Legacy rows carry no target: that is UNKNOWN, never a zero.
+
+    Printing ``to the cheap model: 0`` for a log that simply never recorded a
+    direction would claim the router went nowhere, which the data cannot say.
+    """
+    db = str(tmp_path / "log.db")
+    log(db, BIG, BIG_ON_STRONG, "SWITCH")
+    log(db, SMALL, SMALL_ON_STRONG, "SWITCH")
+    _, out = run(capsys, db, write_prices(tmp_path))
+    assert "requests shadow mode would have switched: 2" in out
+    assert "by direction: UNKNOWN" in out
+    assert "to the cheap model: 0" not in out
+
+
+def test_report_switch_direction_counts_a_partly_unknown_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mix of known and unknown targets keeps the known counts and the rest."""
+    db = str(tmp_path / "log.db")
+    log(db, BIG, BIG_ON_STRONG, "SWITCH", target_model="local-model")
+    log(db, BIG, BIG_ON_STRONG, "SWITCH")
+    _, out = run(capsys, db, write_prices(tmp_path))
+    assert "requests shadow mode would have switched to the cheap model: 1" in out
+    assert "requests shadow mode would have switched back to the strong model: 0" in out
+    assert "with an unknown direction: 1" in out
+
+
+def test_report_prints_zero_directions_when_nothing_switched(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = str(tmp_path / "log.db")
+    log(db, BIG, BIG_ON_STRONG, "STAY")
+    _, out = run(capsys, db, write_prices(tmp_path))
+    assert "requests shadow mode would have switched: 0" in out
+    assert "requests shadow mode would have switched to the cheap model: 0" in out
+    assert "requests shadow mode would have switched back to the strong model: 0" in out
 
 
 def test_report_labels_the_saving_as_an_estimate(

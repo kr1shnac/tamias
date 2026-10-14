@@ -524,6 +524,10 @@ def test_sanitize_effort_is_pure_and_type_tolerant() -> None:
     assert sanitize_effort("high") == "high"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.chmod(0o600) is a no-op on Windows (documented in docs/PLATFORMS.md)",
+)
 def test_a_new_database_and_any_sidecars_are_private_to_the_user(tmp_path: Path) -> None:
     """The log is per-session metering: the file, WAL, SHM and journal are 0600.
 

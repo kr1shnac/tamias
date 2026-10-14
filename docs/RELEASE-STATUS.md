@@ -1,12 +1,14 @@
 # Release Status
 
-## Public alpha (0.1.0a4)
+## Public alpha (0.1.0a5)
 
 | Area | Status | Evidence or limitation |
 | --- | --- | --- |
 | Local proxy metering | Implemented | Chat, Responses, and Anthropic routes share one log; offline client-matrix test |
 | Shadow routing | Implemented | Decisions recorded without rewriting upstream requests |
-| Active routing | Disabled | Public alpha accepts only `shadow` and `off`; `active` is rejected |
+| Active routing | Implemented | Opt-in via `--router-mode active`; rewrites `model` on a SWITCH. Not the default |
+| Two-way task routing | Implemented | Opt-in via `--task-routing on`; needs both models; records in `shadow`, applies in `active`; fixtures only |
+| Report switch directions | Implemented | Splits switches into cheap/strong from `decision_target_model`; prints UNKNOWN when a log recorded no target |
 | Cost provenance | Implemented | Provider billed cost and list-price computation remain separate |
 | Legacy cost rows | Unknown | Ambiguous `cost_usd` is excluded from computed/reconciliation totals |
 | Session privacy | Implemented | Per-database salt and legacy session migration |

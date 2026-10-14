@@ -60,12 +60,14 @@ host = "0.0.0.0"
 port = 9000
 min_gap = 3
 inject_usage = true
+task_routing = true
 """,
     )
     cfg = load_config(path)
     assert cfg.upstream == "https://example.test/api"
     assert cfg.port == 9000 and cfg.min_gap == 3
     assert cfg.inject_usage is True
+    assert cfg.task_routing is True
     assert cfg.router_mode == "off"
 
 
@@ -81,6 +83,13 @@ def test_bad_type_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigError) as exc:
         load_config(path)
     assert "port" in str(exc.value)
+
+
+def test_non_boolean_task_routing_is_rejected(tmp_path: Path) -> None:
+    path = _write(tmp_path / "config.toml", 'task_routing = "on"\n')
+    with pytest.raises(ConfigError) as exc:
+        load_config(path)
+    assert "task_routing" in str(exc.value)
 
 
 def test_unknown_provider_is_rejected(tmp_path: Path) -> None:
@@ -116,6 +125,7 @@ def _namespace(**kwargs) -> argparse.Namespace:
         "upstream": None,
         "provider": None,
         "router_mode": "shadow",
+        "task_routing": "off",
         "_argv": [],
     }
     base.update(kwargs)
@@ -142,11 +152,28 @@ def test_resolve_upstream_config_provider_preset(monkeypatch) -> None:
 
 
 def test_resolve_router_mode_validates_config(monkeypatch) -> None:
-    cfg = Config(router_mode="active")
+    cfg = Config(router_mode="yolo")
     with pytest.raises(ConfigError):
         cli._resolve_router_mode(_namespace(), cfg)
+    assert cli._resolve_router_mode(_namespace(), Config(router_mode="active")) == "active"
     assert cli._resolve_router_mode(_namespace(), Config(router_mode="off")) == "off"
     assert cli._resolve_router_mode(_namespace(), Config()) == "shadow"
+
+
+def test_resolve_task_routing_defaults_off() -> None:
+    assert cli._resolve_task_routing(_namespace(), Config()) is False
+
+
+def test_resolve_task_routing_config_key_enables() -> None:
+    assert cli._resolve_task_routing(_namespace(), Config(task_routing=True)) is True
+    assert cli._resolve_task_routing(_namespace(), Config(task_routing=False)) is False
+
+
+def test_resolve_task_routing_flag_beats_config() -> None:
+    on = _namespace(task_routing="on", _argv=["--task-routing", "on"])
+    off = _namespace(task_routing="off", _argv=["--task-routing", "off"])
+    assert cli._resolve_task_routing(on, Config(task_routing=False)) is True
+    assert cli._resolve_task_routing(off, Config(task_routing=True)) is False
 
 
 def test_config_path_command(monkeypatch, tmp_path: Path, capsys) -> None:
@@ -280,6 +307,108 @@ def test_serve_flag_beats_config_port(monkeypatch, tmp_path: Path) -> None:
     assert captured == {"port": 8123}
 
 
+def test_serve_parser_task_routing_defaults_off() -> None:
+    args = cli.build_parser().parse_args(["serve"])
+    assert args.task_routing == "off"
+
+
+def test_serve_parser_task_routing_binary_defaults_off() -> None:
+    args = cli.build_parser().parse_args(["serve"])
+    assert args.task_routing_binary is False
+
+
+def test_serve_task_routing_on_needs_both_models(monkeypatch, tmp_path: Path, capsys) -> None:
+    sheet = _write(tmp_path / "prices.toml", 'date = "2026-10-06"\n[model]\ninput=1\noutput=1\n')
+    code = cli.main(
+        _serve_args(tmp_path, sheet, "--task-routing", "on", "--strong-model", "strong")
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "--task-routing" in err
+    assert "--cheap-model" in err
+
+
+def test_serve_task_routing_on_needs_a_strong_model(monkeypatch, tmp_path: Path, capsys) -> None:
+    sheet = _write(tmp_path / "prices.toml", 'date = "2026-10-06"\n[model]\ninput=1\noutput=1\n')
+    code = cli.main(_serve_args(tmp_path, sheet, "--task-routing", "on", "--cheap-model", "cheap"))
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "--strong-model" in err
+
+
+def test_serve_task_routing_config_key_needs_models(monkeypatch, tmp_path: Path, capsys) -> None:
+    sheet = _write(tmp_path / "prices.toml", 'date = "2026-10-06"\n[model]\ninput=1\noutput=1\n')
+    cfg = _write(tmp_path / "config.toml", "task_routing = true\n")
+    monkeypatch.setenv(CONFIG_ENV_VAR, str(cfg))
+    code = cli.main(_serve_args(tmp_path, sheet))
+    assert code == 2
+    assert "--task-routing" in capsys.readouterr().err
+
+
+def test_serve_task_routing_binary_needs_task_routing(monkeypatch, tmp_path: Path, capsys) -> None:
+    sheet = _write(tmp_path / "prices.toml", 'date = "2026-10-06"\n[model]\ninput=1\noutput=1\n')
+    code = cli.main(_serve_args(tmp_path, sheet, "--task-routing-binary"))
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "--task-routing-binary" in err
+    assert "--task-routing on" in err
+
+
+def test_serve_task_routing_on_with_both_models_starts(monkeypatch, tmp_path: Path) -> None:
+    sheet = _write(tmp_path / "prices.toml", 'date = "2026-10-06"\n[model]\ninput=1\noutput=1\n')
+    captured: dict[str, object] = {}
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: captured.update(kw))
+    code = cli.main(
+        _serve_args(
+            tmp_path,
+            sheet,
+            "--task-routing",
+            "on",
+            "--strong-model",
+            "strong",
+            "--cheap-model",
+            "cheap",
+        )
+    )
+    assert code == 0
+    assert captured["host"] == "127.0.0.1"
+
+
+def test_serve_router_config_carries_task_routing_and_terms(tmp_path: Path) -> None:
+    router_toml = _write(
+        tmp_path / "router.toml", 'strong_terms = ["frobnicate"]\nweak_terms = ["twiddle"]\n'
+    )
+    args = argparse.Namespace(
+        router_config=str(router_toml),
+        router_profile="generic",
+        effort_policy="off",
+        task_routing="on",
+        cheap_model="cheap",
+        strong_model="strong",
+        min_gap=None,
+    )
+    config = cli._serve_router_config(args)
+    assert config.task_routing is True
+    assert config.strong_terms == frozenset({"frobnicate"})
+    assert config.weak_terms == frozenset({"twiddle"})
+
+
+def test_serve_router_config_carries_binary_task_routing(tmp_path: Path) -> None:
+    router_toml = _write(tmp_path / "router.toml", "")
+    args = argparse.Namespace(
+        router_config=str(router_toml),
+        router_profile="generic",
+        effort_policy="off",
+        task_routing="on",
+        task_routing_binary=True,
+        cheap_model="cheap",
+        strong_model="strong",
+        min_gap=None,
+    )
+    config = cli._serve_router_config(args)
+    assert config.binary_task_routing is True
+
+
 def _serve_args(tmp_path: Path, sheet: Path, *extra: str) -> list[str]:
     return [
         "serve",
@@ -332,3 +461,34 @@ def test_serve_without_tls_does_not_pass_ssl(monkeypatch, tmp_path: Path) -> Non
     monkeypatch.setattr("uvicorn.run", lambda app, **kw: captured.update(kw))
     assert cli.main(_serve_args(tmp_path, sheet)) == 0
     assert "ssl_certfile" not in captured
+
+
+def test_serve_parser_middle_model_defaults_empty() -> None:
+    args = cli.build_parser().parse_args(["serve"])
+    assert args.middle_model == ""
+
+
+def test_serve_middle_model_needs_task_routing(monkeypatch, tmp_path: Path, capsys) -> None:
+    sheet = _write(tmp_path / "prices.toml", 'date = "2026-10-06"\n[model]\ninput=1\noutput=1\n')
+    code = cli.main(_serve_args(tmp_path, sheet, "--middle-model", "middle"))
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "--middle-model" in err
+    assert "--task-routing on" in err
+
+
+def test_serve_router_config_carries_middle_model(tmp_path: Path) -> None:
+    router_toml = _write(tmp_path / "router.toml", "")
+    args = argparse.Namespace(
+        router_config=str(router_toml),
+        router_profile="generic",
+        effort_policy="off",
+        task_routing="on",
+        task_routing_binary=False,
+        middle_model="middle-1",
+        cheap_model="cheap",
+        strong_model="strong",
+        min_gap=None,
+    )
+    config = cli._serve_router_config(args)
+    assert config.middle_model == "middle-1"

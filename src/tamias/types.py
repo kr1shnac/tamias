@@ -77,9 +77,12 @@ class SessionState:
     """Where one session currently sits in its routing sequence.
 
     Holds no conversation content: only the session identity, how many
-    requests have been seen, and the model currently in use.
+    requests have been seen, the model currently in use, and the request index
+    of the last acted-on SWITCH (None before the first switch, so hysteresis is
+    measured from the start of the session).
     """
 
     session_id: str
     request_index: int
     current_model: str
+    last_switch_index: int | None = None

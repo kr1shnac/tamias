@@ -5,6 +5,40 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0a5] - 2026-10-14
+
+### Added
+
+- Two-way task routing for user turns: `tamias serve --task-routing on`
+  classifies each user turn with `tamias.difficulty.classify_task` and routes it
+  to `--strong-model` or `--cheap-model`. It is off by default and needs both
+  models; a turn the classifier cannot place stays put.
+- `--router-config` accepts `strong_terms` and `weak_terms` to replace the
+  task-routing vocabulary.
+- An offline end-to-end rehearsal in `tests/test_e2e.py`: the serve app is built
+  in `active` mode with task routing on, a weak user turn (asked for the strong
+  model) and a strong user turn (asked for the cheap model) are driven through
+  it, and the request log is asserted to show `model_used != model_requested` in
+  both directions. Its shadow counterpart records the same decisions with
+  `model_used == model_requested`.
+- Task routing also switches a hard or failed tool turn back to `--strong-model`
+  when the session is already on the cheap model, subject to `--min-gap`.
+- `tamias report` splits its switch count into "to the cheap model" and "back to
+  the strong model", read from the recorded `decision_target_model`. A log whose
+  switched rows predate that column prints `UNKNOWN`, not a misleading zero.
+
+### Changed
+
+- Active routing is available again: `--router-mode active` rewrites the
+  request's `model` on a SWITCH decision. It stays opt-in; `shadow` remains the
+  default and still never changes a request.
+- The demo dry-run client sends one strong-task and one weak-task user turn, so
+  a `--task-routing` rehearsal exercises both directions.
+- `demo/RUNBOOK.md` documents the active task-routing rehearsal and explains why
+  the two demo arms stay shadow-only.
+
+[0.1.0a5]: https://pypi.org/project/tamias/0.1.0a5/
+
 ## [0.1.0a4] - 2026-10-10
 
 ### Added

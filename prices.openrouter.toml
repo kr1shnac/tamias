@@ -33,6 +33,13 @@ output = 0.0
 cached_input = 0.0
 cache_write = 0.0
 
+# The everyday model between the two, for three-way routing.
+["nvidia/nemotron-3-super-120b-a12b:free"]
+input = 0.0
+output = 0.0
+cached_input = 0.0
+cache_write = 0.0
+
 # A third free model, kept so a report has more than two rows to compare.
 ["poolside/laguna-s-2.1:free"]
 input = 0.0

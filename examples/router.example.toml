@@ -3,12 +3,17 @@
 # Flat top-level keys only: the loader rejects an unknown key, a mistyped value
 # and any table, so a typo fails loudly instead of silently doing nothing.
 # Recognised keys: easy_tools, edit_tools, shell_tools, error_markers,
-# big_output_chars, min_gap.
+# big_output_chars, min_gap, strong_terms, weak_terms.
 #
 # `profile` is not a key here on purpose -- it is `--router-profile` on the
 # command line, because the file must not pick the rules used to judge the
 # results it describes. `cheap_model` and `strong_model` are `--cheap-model`
 # and `--strong-model` for the same reason.
+#
+# Task routing itself is `--task-routing on` (or `task_routing = true` in the
+# user config file), and it needs both a strong and a cheap model. `strong_terms`
+# and `weak_terms` below only choose the vocabulary it matches a user turn
+# against; they do nothing while task routing is off.
 
 # Exact tool names that always count as easy, added to the built-in six.
 easy_tools = ["shell", "bash", "read", "grep", "ls", "glob"]
@@ -28,3 +33,13 @@ big_output_chars = 4096
 
 # Requests that must pass between two switches (hysteresis).
 min_gap = 3
+
+# Task-routing vocabulary: a user turn containing a strong term routes to the
+# strong model, a weak term to the cheap model, and a turn with neither stays.
+# These keys REPLACE the built-in defaults when present; omit a key to keep the
+# defaults. Matching is case-insensitive substring search, and a strong term
+# wins when both match.
+strong_terms = ["refactor", "debug", "architecture", "race condition"]
+
+# Weak terms mark cheap mechanical work.
+weak_terms = ["typo", "rename", "docstring", "format"]

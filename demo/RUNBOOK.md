@@ -4,6 +4,27 @@ Everything below is run from the repo root on the current branch. Every command
 uses the project venv; there is no bare `python` or `pytest` anywhere in this
 document.
 
+## Windows
+
+On Windows the runner is `demo\run_arm.ps1`, a PowerShell port of
+`demo/run_arm.sh` with identical behaviour. The venv lives in
+`.venv\Scripts\python.exe` and the task project is generated under `%TEMP%`.
+Replace the `bash demo/run_arm.sh …` lines below with:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run_arm.ps1 <baseline|routed> <n> [--dry-run] [--force]
+```
+
+Rehearse with quoted paths, because the repo path may contain spaces:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run_arm.ps1 routed   1 --dry-run --force
+powershell -NoProfile -ExecutionPolicy Bypass -File demo\run_arm.ps1 baseline 1 --dry-run --force
+```
+
+The `report`, `dashboard` and `agent-config` commands are plain Python and run
+unchanged on Windows (use `.venv\Scripts\python.exe -m tamias.cli …`).
+
 The demo is one small task run twice under two arms:
 
 | arm | proxy flags | what it records |
@@ -13,17 +34,48 @@ The demo is one small task run twice under two arms:
 
 ## Alpha boundary (read this first)
 
-In the 0.1.0a4 alpha, **tamias does not rewrite provider requests.** `active`
-routing is rejected outright: `tamias serve --router-mode active` fails with
-`invalid choice: 'active' (choose from shadow, off)`, and the library raises
-`ValueError`. Both arms therefore run `shadow`, which *records* what the router
-would do without touching the bytes. In both arms the upstream still runs the
-requested (strong) model, so **no row has `model_used != model_requested`**.
+**Active routing is available again and stays opt-in.** `--router-mode` takes
+`shadow` (the default), `active` and `off`. `shadow` records what the router
+would do without touching the bytes; `active` applies a SWITCH by rewriting the
+request's `model` before it is forwarded, so a row's `model_used` can differ from
+its `model_requested`; `off` disables routing entirely.
 
-What the two arms show is the router's recorded intent: the `routed` arm
-configures a cheap model, so its SWITCH decisions name a target; the `baseline`
-arm configures none, so its SWITCH decisions have no target. The saving figure
-`tamias report` prints is an **estimate**, labelled as such, not a measurement.
+The two demo arms below still run `shadow`, on purpose: the committed
+`demo/runs/` evidence is shadow, and `tests/test_demo_runner.py` pins the runner
+to shadow. So in the demo neither arm rewrites a request and **no committed row
+has `model_used != model_requested`**. What the two arms show is the router's
+recorded intent: the `routed` arm configures a cheap model, so its SWITCH
+decisions name a target; the `baseline` arm configures none, so its SWITCH
+decisions have no target. The saving figure `tamias report` prints is an
+**estimate**, labelled as such, not a measurement.
+
+### Rehearsing active task routing offline
+
+Active routing is fully rehearsable with no key and no network. Start the test
+suite's mock upstream on a second loopback port, point `serve` at it in `active`
+mode with two-way task routing on, and drive it with the same dry-run client:
+
+```sh
+# 1. the simulated upstream
+.venv/bin/python -m uvicorn --factory tests.mock_upstream:create_mock_upstream \
+  --host 127.0.0.1 --port 9001 --log-level warning &
+
+# 2. the proxy, active mode, task routing on
+.venv/bin/python -m tamias.cli serve \
+  --upstream http://127.0.0.1:9001 --prices prices.openrouter-sim.toml \
+  --db /tmp/active.db --router-mode active --task-routing on \
+  --cheap-model "$CHEAP_MODEL" --strong-model "$STRONG_MODEL" --inject-usage
+
+# 3. the client
+.venv/bin/python demo/dry_run_client.py --proxy http://127.0.0.1:8000 --model "$STRONG_MODEL"
+```
+
+`tests/test_e2e.py` is the automated version of this rehearsal. It builds the
+serve app exactly as the CLI does, sends a weak user turn (asked for the strong
+model) and then a strong user turn (asked for the cheap model), and asserts the
+log shows `model_used != model_requested` in **both** directions. Its shadow
+counterpart shows the same decisions recorded with
+`model_used == model_requested`, i.e. shadow still records only.
 
 Each run writes `demo/runs/<arm>-<n>.db` (the request log) and
 `demo/runs/<arm>-<n>.json` (the score). `.gitignore` ignores `*.db` and
@@ -236,9 +288,10 @@ Read this before quoting any number from this demo.
 - **Three runs per arm is not a sample.** Three numbers have no confidence
   interval. If the routed arm fixed the task 3 times out of 3, that is not
   evidence that routing is 100% as good as not routing.
-- **The alpha does not apply routing.** Every committed run is `shadow`: no row
-  was rewritten. Any "saving" is what the router *would* do, printed by
-  `tamias report` as an `estimate … not measured`.
+- **The committed demo does not apply routing.** Every committed run is `shadow`:
+  no row was rewritten. Active routing exists (see the alpha boundary above), but
+  the demo arms keep it off. Any "saving" is what the router *would* do, printed
+  by `tamias report` as an `estimate … not measured`.
 - **The prices in the dry runs are invented.** `prices.openrouter-sim.toml`
   carries `simulated = true` and every amount derived from it is stamped
   `SIMULATED PRICES, NOT REAL SAVINGS`. The model *ids* are real; the *rates* are
@@ -274,9 +327,10 @@ Read this before quoting any number from this demo.
   `--effort-style {openrouter,openai}`, so leaving it empty is no longer
   required. It stays opt-in: with it empty the proxy forwards the body
   byte-for-byte. **What is verified:** the requested effort is recorded in the
-  log and the flag is accepted. **What is not:** with `active` routing disabled,
-  tamias does not rewrite the effort field in this alpha, and in any case it does
-  not record whether the provider *honoured* a requested effort.
+  log and the flag is accepted. **What is not:** outside `active` mode tamias
+  does not rewrite the effort field — `shadow` and `off` leave it untouched — and
+  in any case it does not record whether the provider *honoured* a requested
+  effort.
 - **The dashboard runs on this branch.** Section 5's `tamias dashboard --db …
   --prices …` both work. `tamias report` reads the same files without a browser
   if you would rather stay in the terminal.

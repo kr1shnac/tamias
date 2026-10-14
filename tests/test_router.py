@@ -2,6 +2,7 @@
 
 import copy
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -211,3 +212,303 @@ def test_decide_uses_default_config_when_omitted() -> None:
     assert decide(body, state(), RouterConfig(cheap_model="cheap-1", min_gap=1)).action == (
         "SWITCH"
     )
+
+
+TASK_CONFIG = RouterConfig(
+    cheap_model="cheap-1",
+    strong_model="strong-1",
+    min_gap=3,
+    task_routing=True,
+    strong_terms=frozenset({"refactor"}),
+    weak_terms=frozenset({"typo"}),
+)
+
+
+def task_state(
+    index: int = 5, model: str = "strong-1", last_switch: int | None = None
+) -> SessionState:
+    return SessionState(
+        session_id="s1",
+        request_index=index,
+        current_model=model,
+        last_switch_index=last_switch,
+    )
+
+
+def test_task_routing_weak_user_turn_switches_to_cheap() -> None:
+    body = {"model": "strong-1", "messages": [{"role": "user", "content": "fix a typo"}]}
+    decision = decide(body, task_state(model="strong-1"), TASK_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "cheap-1"
+    assert "typo" not in decision.reason
+
+
+def test_task_routing_strong_user_turn_switches_to_strong() -> None:
+    body = {
+        "model": "cheap-1",
+        "messages": [{"role": "user", "content": "refactor the parser"}],
+    }
+    decision = decide(body, task_state(model="cheap-1"), TASK_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "strong-1"
+    assert "refactor" not in decision.reason
+
+
+def test_task_routing_strong_turn_without_a_strong_model_stays() -> None:
+    config = RouterConfig(
+        cheap_model="cheap-1",
+        strong_model="",
+        min_gap=0,
+        task_routing=True,
+        strong_terms=frozenset({"refactor"}),
+    )
+    body = {
+        "model": "cheap-1",
+        "messages": [{"role": "user", "content": "refactor the parser"}],
+    }
+    decision = decide(body, task_state(model="cheap-1"), config)
+    assert decision.action == "STAY"
+    assert decision.target_model is None
+
+
+def test_task_routing_already_on_target_stays() -> None:
+    body = {"model": "cheap-1", "messages": [{"role": "user", "content": "fix a typo"}]}
+    decision = decide(body, task_state(model="cheap-1"), TASK_CONFIG)
+    assert decision.action == "STAY"
+    assert decision.target_model is None
+    assert "already on cheap-1" in decision.reason
+
+
+def test_task_routing_disabled_keeps_the_planning_stay() -> None:
+    config = RouterConfig(
+        cheap_model="cheap-1",
+        strong_model="strong-1",
+        min_gap=0,
+        task_routing=False,
+        strong_terms=frozenset({"refactor"}),
+        weak_terms=frozenset({"typo"}),
+    )
+    body = {"model": "strong-1", "messages": [{"role": "user", "content": "fix a typo"}]}
+    decision = decide(body, task_state(model="strong-1"), config)
+    assert decision.action == "STAY"
+    assert decision.reason == "user turn: planning"
+
+
+def test_tool_error_on_cheap_switches_back_to_strong() -> None:
+    decision = decide(
+        body_with_tool("bash", "Traceback: boom"),
+        task_state(index=5, model="cheap-1"),
+        TASK_CONFIG,
+    )
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "strong-1"
+    assert decision.reason == "tool error: needs strong model"
+
+
+@pytest.mark.parametrize("tool", ["edit_file", "read_shell", "todo_write"])
+def test_hard_tool_on_cheap_switches_back_to_strong(tool: str) -> None:
+    decision = decide(
+        body_with_tool(tool, "did something"),
+        task_state(index=5, model="cheap-1"),
+        TASK_CONFIG,
+    )
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "strong-1"
+    assert tool in decision.reason
+
+
+def test_return_to_strong_honours_min_gap() -> None:
+    body = body_with_tool("edit_file", "wrote 1 file")
+    decision = decide(body, task_state(index=2, model="cheap-1"), TASK_CONFIG)
+    assert decision.action == "STAY"
+    assert decision.target_model is None
+    assert "hysteresis" in decision.reason
+
+
+def test_return_to_strong_measures_the_gap_since_the_last_switch() -> None:
+    body = body_with_tool("edit_file", "wrote 1 file")
+    # The session joined the cheap model at index 4, so at index 6 the gap is 2.
+    stayed = decide(body, task_state(index=6, model="cheap-1", last_switch=4), TASK_CONFIG)
+    assert stayed.action == "STAY"
+    # At index 7 the gap clears min_gap of 3.
+    switched = decide(body, task_state(index=7, model="cheap-1", last_switch=4), TASK_CONFIG)
+    assert switched.action == "SWITCH"
+    assert switched.target_model == "strong-1"
+
+
+def test_tool_error_on_cheap_stays_without_task_routing() -> None:
+    decision = decide(
+        body_with_tool("bash", "Traceback: boom"),
+        task_state(index=99, model="cheap-1"),
+        CONFIG,
+    )
+    assert decision.action == "STAY"
+    assert decision.reason == "tool error: needs strong model"
+
+
+def test_tool_error_on_strong_stays_under_task_routing() -> None:
+    decision = decide(
+        body_with_tool("bash", "Traceback: boom"),
+        task_state(index=99, model="strong-1"),
+        TASK_CONFIG,
+    )
+    assert decision.action == "STAY"
+    assert decision.reason == "tool error: needs strong model"
+
+
+def test_hard_tool_on_strong_stays_under_task_routing() -> None:
+    decision = decide(
+        body_with_tool("edit_file", "wrote 1 file"),
+        task_state(index=99, model="strong-1"),
+        TASK_CONFIG,
+    )
+    assert decision.action == "STAY"
+    assert decision.target_model is None
+
+
+def test_easy_tool_on_cheap_stays_under_task_routing() -> None:
+    decision = decide(
+        body_with_tool("ls", "a.txt"),
+        task_state(index=99, model="cheap-1"),
+        TASK_CONFIG,
+    )
+    assert decision.action == "STAY"
+
+
+BINARY_CONFIG = RouterConfig(
+    cheap_model="cheap-1",
+    strong_model="strong-1",
+    min_gap=0,
+    task_routing=True,
+    binary_task_routing=True,
+    strong_terms=frozenset({"refactor"}),
+    weak_terms=frozenset({"typo"}),
+)
+
+
+def binary_body(text: str, model: str) -> dict:
+    return {"model": model, "messages": [{"role": "user", "content": text}]}
+
+
+def test_binary_routing_sends_a_neutral_strong_looking_turn_to_strong() -> None:
+    body = binary_body("explain how this database schema scales across regions", "cheap-1")
+    decision = decide(body, task_state(index=99, model="cheap-1"), BINARY_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "strong-1"
+
+
+def test_binary_routing_sends_a_neutral_casual_turn_to_cheap() -> None:
+    body = binary_body("what is the capital of France?", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), BINARY_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "cheap-1"
+
+
+def test_binary_routing_never_stays_on_unknown() -> None:
+    # The same neutral text stays put without binary mode...
+    neutral = "the quick brown fox jumps over the lazy dog"
+    plain = decide(
+        binary_body(neutral, "cheap-1"),
+        task_state(index=99, model="cheap-1"),
+        TASK_CONFIG,
+    )
+    assert plain.action == "STAY"
+    # ...but binary mode forces a two-way answer, so it switches to strong.
+    forced = decide(
+        binary_body(neutral, "cheap-1"),
+        task_state(index=99, model="cheap-1"),
+        BINARY_CONFIG,
+    )
+    assert forced.action == "SWITCH"
+    assert forced.target_model == "strong-1"
+
+
+def test_binary_routing_still_honours_custom_terms() -> None:
+    body = binary_body("fix a typo", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), BINARY_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "cheap-1"
+
+
+THREE_CONFIG = RouterConfig(
+    cheap_model="cheap-1",
+    middle_model="middle-1",
+    strong_model="strong-1",
+    min_gap=0,
+    task_routing=True,
+    strong_terms=frozenset({"refactor"}),
+    weak_terms=frozenset({"typo"}),
+    middle_terms=frozenset({"summarize"}),
+)
+
+
+def test_three_way_strong_term_targets_strong() -> None:
+    body = binary_body("refactor the parser", "cheap-1")
+    decision = decide(body, task_state(index=99, model="cheap-1"), THREE_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "strong-1"
+
+
+def test_three_way_weak_term_targets_cheap() -> None:
+    body = binary_body("fix a typo", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), THREE_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "cheap-1"
+
+
+def test_three_way_middle_term_targets_middle() -> None:
+    body = binary_body("summarize the document", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), THREE_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "middle-1"
+
+
+def test_three_way_neutral_turn_targets_middle() -> None:
+    body = binary_body("the quick brown fox jumps over the lazy dog", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), THREE_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "middle-1"
+
+
+def test_three_way_already_on_the_middle_model_stays() -> None:
+    body = binary_body("summarize the document", "middle-1")
+    decision = decide(body, task_state(index=99, model="middle-1"), THREE_CONFIG)
+    assert decision.action == "STAY"
+
+
+def test_three_way_takes_precedence_over_binary() -> None:
+    config = replace(THREE_CONFIG, binary_task_routing=True)
+    body = binary_body("the quick brown fox jumps over the lazy dog", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), config)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "middle-1"
+
+
+DEFAULT_TERMS_CONFIG = RouterConfig(
+    cheap_model="cheap-1",
+    middle_model="middle-1",
+    strong_model="strong-1",
+    min_gap=0,
+    task_routing=True,
+)
+
+
+def test_three_way_defaults_route_an_everyday_prompt_to_middle() -> None:
+    body = binary_body("Explain how to set up a home wifi router.", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), DEFAULT_TERMS_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "middle-1"
+
+
+def test_three_way_defaults_route_a_hard_prompt_to_strong() -> None:
+    body = binary_body("Refactor the authentication module.", "cheap-1")
+    decision = decide(body, task_state(index=99, model="cheap-1"), DEFAULT_TERMS_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "strong-1"
+
+
+def test_three_way_defaults_route_a_light_prompt_to_cheap() -> None:
+    body = binary_body("Fix the typo in the readme.", "strong-1")
+    decision = decide(body, task_state(index=99, model="strong-1"), DEFAULT_TERMS_CONFIG)
+    assert decision.action == "SWITCH"
+    assert decision.target_model == "cheap-1"

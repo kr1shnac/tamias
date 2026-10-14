@@ -153,6 +153,7 @@ def test_the_shipped_openrouter_sheet_prices_its_free_models_at_zero():
     assert sheet.simulated is False
     assert set(sheet.models) == {
         "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3-super-120b-a12b:free",
         "nvidia/nemotron-3.5-lightning:free",
         "poolside/laguna-s-2.1:free",
     }
@@ -179,11 +180,15 @@ def test_the_shipped_openrouter_simulated_sheet_is_simulated_with_invented_price
     root = Path(__file__).resolve().parents[1]
     sheet = load_price_sheet(root / "prices.openrouter-sim.toml")
     ultra = "nvidia/nemotron-3-ultra-550b-a55b:free"
+    super_ = "nvidia/nemotron-3-super-120b-a12b:free"
     lightning = "nvidia/nemotron-3.5-lightning:free"
     assert sheet.simulated is True
-    assert set(sheet.models) == {ultra, lightning}
+    assert set(sheet.models) == {ultra, super_, lightning}
     assert sheet.get(ultra) == ModelPrice(
         input=3.0, output=15.0, cached_input=0.30, cache_write=0.0, cache_write_1h=0.0
+    )
+    assert sheet.get(super_) == ModelPrice(
+        input=1.0, output=5.0, cached_input=0.10, cache_write=0.0, cache_write_1h=0.0
     )
     assert sheet.get(lightning) == ModelPrice(
         input=0.25, output=1.25, cached_input=0.03, cache_write=0.0, cache_write_1h=0.0
@@ -192,10 +197,12 @@ def test_the_shipped_openrouter_simulated_sheet_is_simulated_with_invented_price
     usage = Usage(10_000, 2_000, 0, None)
     assert compute_cost(ultra, usage, sheet).usd == pytest.approx(0.06)
     assert compute_cost(lightning, usage, sheet).usd < compute_cost(ultra, usage, sheet).usd
+    assert compute_cost(lightning, usage, sheet).usd < compute_cost(super_, usage, sheet).usd
+    assert compute_cost(super_, usage, sheet).usd < compute_cost(ultra, usage, sheet).usd
 
     # OpenAI-shaped usage reports no cache-write count.  cache_write = 0 keeps
     # that from making the rehearsal UNKNOWN.
-    for model in (ultra, lightning):
+    for model in (ultra, super_, lightning):
         assert sheet.get(model).cache_write == 0
         assert compute_cost(model, usage, sheet).usd is not None
 

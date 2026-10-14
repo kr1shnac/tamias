@@ -1,19 +1,27 @@
 """The demo runner must stay inside the alpha boundary and be non-destructive.
 
-`active` routing is rejected in 0.1.0a4, so the runner must never ask for it, and
-it must refuse to overwrite a committed run unless `--force` is passed.  These
-are static/cheap checks: they read the script and run its `--help`, without
-starting the proxy.
+The committed demo records shadow decisions, so the runner must never ask for
+`active` routing, and it must refuse to overwrite a committed run unless
+`--force` is passed.  These are static/cheap checks: they read the script and
+run its `--help`, without starting the proxy.
 """
 
 from __future__ import annotations
 
 import socket
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 RUN_ARM = REPO / "demo" / "run_arm.sh"
+
+_NEEDS_POSIX_SHELL = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="demo/run_arm.sh is a POSIX shell script; Windows has no compatible bash",
+)
 
 
 def test_runner_never_requests_active_routing() -> None:
@@ -28,6 +36,7 @@ def test_runner_documents_the_alpha_boundary() -> None:
     assert "--force" in text
 
 
+@_NEEDS_POSIX_SHELL
 def test_runner_help_exits_zero() -> None:
     completed = subprocess.run(
         ["bash", str(RUN_ARM), "--help"],
@@ -40,6 +49,7 @@ def test_runner_help_exits_zero() -> None:
     assert "usage:" in (completed.stdout + completed.stderr)
 
 
+@_NEEDS_POSIX_SHELL
 def test_runner_fails_fast_when_proxy_port_is_busy() -> None:
     """A stale listener on the proxy port must abort before any real work.
 

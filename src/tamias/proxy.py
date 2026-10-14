@@ -329,6 +329,7 @@ class SessionRecord:
             session_id=self.session_id,
             request_index=self.request_index,
             current_model=self.current_model,
+            last_switch_index=self.last_switch_index,
         )
 
 
@@ -384,9 +385,7 @@ def create_app(
     transport: httpx.AsyncBaseTransport | None = None,
     effort_style: str = "openrouter",
 ) -> FastAPI:
-    if router_mode == "active":
-        raise ValueError("active routing is disabled for the public alpha; use shadow or off")
-    if router_mode not in ("shadow", "off"):
+    if router_mode not in ("shadow", "active", "off"):
         raise ValueError(f"unknown router mode: {router_mode}")
     base = upstream_url.rstrip("/")
     timeout = upstream_timeout_seconds()
@@ -512,8 +511,8 @@ def create_app(
         """The exact bytes to send upstream.
 
         Shadow mode returns ``raw`` unchanged: the decision is recorded, never
-        applied.  Only ``router_mode == "active"`` may rewrite ``model`` or add
-        a router-selected reasoning effort; only the opt-in ``inject_usage`` may
+        applied.  Only ``router_mode == "active"`` may rewrite ``model`` or add a
+        router-selected reasoning effort; only the opt-in ``inject_usage`` may
         add ``stream_options``.
         """
         if (

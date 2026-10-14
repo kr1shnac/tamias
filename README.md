@@ -64,8 +64,10 @@ Instead of repeating flags, put them in `~/.tamias/config.toml` (or the path in
 provider = "openrouter"   # openrouter | openai | ollama
 prices = "prices.toml"
 db = "requests.db"
-router_mode = "shadow"    # shadow | off
+router_mode = "shadow"    # shadow | active | off
 cheap_model = "some-cheap-model"
+strong_model = "some-strong-model"
+task_routing = false      # opt-in two-way prompt routing (needs both models)
 host = "127.0.0.1"
 port = 8000
 ```
@@ -106,7 +108,7 @@ tamias dashboard --db requests.db --prices prices.toml
 environment or config-file fallback; see Configuration above). Its available
 flags are `--provider`, `--port`, `--host`, `--router-mode`, `--router-profile`,
 `--router-config`, `--cheap-model`, `--strong-model`, `--min-gap`,
-`--effort-policy`, `--effort-style`, `--inject-usage`,
+`--task-routing`, `--effort-policy`, `--effort-style`, `--inject-usage`,
 `--request-usage-cost`, `--auth-token`, `--tls-cert`, `--tls-key`,
 `--max-body-bytes`, `--max-concurrency`, and `--verbose`.
 
@@ -126,12 +128,14 @@ are also available); `tamias doctor` warns once the database passes 500 MB.
 installed metadata.
 
 
-Public alpha routing is limited to `shadow` and `off`; `active` routing is
-disabled because it rewrites provider requests. `--effort-policy easy-low` is
-available for metering policy decisions but does not enable model rewriting.
-`--effort-style` chooses OpenRouter's `reasoning.effort` field or OpenAI's
-`reasoning_effort` field. The log records the requested setting; it does not
-prove the provider applied it.
+Routing has three modes. `shadow` (the default) records the decision without
+touching the request; `active` applies it by rewriting the request's `model`
+field, so the model really switches; `off` disables routing entirely. Active
+routing is opt-in because it changes what the provider runs.
+`--effort-policy easy-low` is available for metering policy decisions but does
+not enable model rewriting. `--effort-style` chooses OpenRouter's
+`reasoning.effort` field or OpenAI's `reasoning_effort` field. The log records
+the requested setting; it does not prove the provider applied it.
 
 If an agent's tools return `Error: ...`, configure `error_markers`; see
 [`examples/router.example.toml`](examples/router.example.toml).
@@ -166,7 +170,8 @@ Three client protocols are metered. Any other path is relayed unlogged.
 | --- | --- |
 | Per-request token and cost log | Yes |
 | Rule-based shadow routing | Yes — records decisions, does not rewrite |
-| Active routing (request rewriting) | No — rejected by the CLI and library |
+| Active routing (request rewriting) | Opt-in `--router-mode active` — rewrites `model` on a SWITCH |
+| Two-way task routing | Opt-in `--task-routing on`; needs both models; recorded in `shadow`, applied in `active` |
 | Reasoning-effort switching | Metering only; provider behaviour unverified |
 | Proxy authentication | Opt-in bearer token; required off loopback |
 | Prompt / response text storage | No — never stored |
@@ -179,8 +184,9 @@ Three client protocols are metered. Any other path is relayed unlogged.
 - It does not store prompt or response text, and it does not log credentials.
 - It does not authenticate with the upstream provider; it forwards the
   credentials the client already sends.
-- It does not rewrite provider requests in this alpha (`active` routing is
-  disabled), so it cannot change which model a provider actually runs.
+- It rewrites a provider request only when `--router-mode active` is set, and
+  only the `model` field (plus a requested reasoning effort); in `shadow` it
+  never changes the request.
 - It does not prove that a provider honoured a requested reasoning effort; the
   log records the request only.
 

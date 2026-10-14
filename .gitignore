@@ -13,3 +13,4 @@ live_check.db
 demo/runs/
 sbom.json
 licenses.csv
+.openrouter.key

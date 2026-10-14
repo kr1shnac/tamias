@@ -2,22 +2,93 @@
 
 Everything on this page describes `tamias.router.decide`: a pure function that
 looks at one request and answers STAY (keep the requested model) or SWITCH
-(rewrite to the configured cheap model). It never mutates the request body and
-never stores conversation text in a decision reason.
+(rewrite to the configured cheap or strong model). It never mutates the request
+body and never stores conversation text in a decision reason.
+
+## Applying a decision
+
+`decide` only answers; the router mode decides whether the answer takes effect.
+
+- **`shadow`** (the default): the decision is recorded and the request is
+  forwarded byte-for-byte, so the requested model always runs.
+- **`active`** (`--router-mode active`): a SWITCH rewrites the request's
+  `model` field before it is forwarded, so the model really changes. With
+  `--effort-policy easy-low` the reasoning-effort field may be rewritten too.
+- **`off`**: no decision is made; every request stays put.
+
+`decide` reads the OpenAI **Chat Completions** body shape (`messages`, with
+`user` / `assistant` / `tool` roles and `tool_calls`). Only the
+`/v1/chat/completions` route currently produces SWITCH decisions; the Anthropic
+Messages and OpenAI Responses bodies are not normalised to this shape yet, so
+they stay put even in `active` mode.
 
 ## Rules, in order
 
-1. A trailing `user` message means the agent is planning -> STAY.
+1. A trailing `user` message means the agent is planning -> STAY. With
+   `--task-routing on` the turn is instead classified (see
+   [Task routing](#task-routing)) and may SWITCH to `strong_model` or
+   `cheap_model`; an unclassifiable turn STAYs.
 2. A trailing `tool` message containing an error marker (see
-   [Error markers](#error-markers)) -> STAY.
+   [Error markers](#error-markers)) -> STAY, or SWITCH back to `strong_model`
+   when task routing is on and the session is on the cheap model (subject to
+   `min_gap`).
 3. A trailing `tool` message from a shell-family tool whose output is at or
    over `big_output_chars` -> STAY.
 4. A trailing `tool` message from an easy tool, with at least `min_gap`
    requests since the last switch -> SWITCH to `cheap_model`.
-5. Anything else -> STAY.
+5. A trailing `tool` message from a hard tool (edit family or unknown) ->
+   SWITCH back to `strong_model` on rule 2's terms.
+6. Anything else -> STAY.
 
 While the session is already on the cheap model the gap counts as zero, so
 hysteresis keeps it there until `min_gap` fresh requests have passed.
+
+## Task routing
+
+Rules 1, 2 and 5 have a two-way variant, but only when the operator opts in.
+Task routing is **off by default** and is enabled by `--task-routing on`, or by
+`task_routing = true` in the user config file:
+
+```sh
+tamias serve --router-mode active --task-routing on \
+  --cheap-model nvidia/nemotron-3.5-lightning:free \
+  --strong-model nvidia/nemotron-3-ultra-550b-a55b:free
+```
+
+Enabling it requires `--strong-model` and `--cheap-model`; `serve` refuses to
+start with only one of them set.
+
+When it is on:
+
+- a **user turn** is classified against `strong_terms` and `weak_terms` (see
+  [Task difficulty terms](#task-difficulty-terms)). A strong term SWITCHes to
+  `strong_model`, a weak term to `cheap_model`, and a turn matching neither
+  stays put. A target that is unset or already in use, or a switch that arrives
+  inside `min_gap`, stays put;
+- a **failed tool call** (rule 2) or a **hard tool** (rule 5) that arrives while
+  the session is on the cheap model SWITCHes back to `strong_model`, again
+  subject to `min_gap`.
+
+The decision is recorded in `shadow` mode like any other; the request is only
+rewritten in `active` mode, and only for the `/v1/chat/completions` route. The
+`decision_target_model` recorded with each row is what lets `tamias report`
+split its switches into "to the cheap model" and "back to the strong model".
+
+## Task difficulty terms
+
+`tamias.difficulty.classify_task` does a case-insensitive substring search of
+the latest user text. A strong term beats a weak one when both match, because on
+an ambiguous turn the strong model is the safe choice. Each profile carries a
+default vocabulary, and a config file's `strong_terms` / `weak_terms` **replace**
+it (they do not add to it):
+
+| Side   | Default terms                                                                                     | Target         |
+| ------ | ------------------------------------------------------------------------------------------------- | -------------- |
+| strong | algorithm, architecture, concurrency, deadlock, debug, design, distributed, investigate, migrate, optimize, race, refactor, security | `strong_model` |
+| weak   | comment, docstring, format, lint, log, readme, rename, typo, variable, whitespace                  | `cheap_model`  |
+
+Classification returns only a label, so no prompt text is ever stored in a
+decision or written to the log.
 
 ## The generic matcher
 
@@ -82,6 +153,8 @@ config file cannot run code.
 | `error_markers`    | array of strings    | substrings that mark a tool result as failed                            |
 | `big_output_chars` | positive integer    | cap on shell output length; at or over it -> STAY (unset = no cap)      |
 | `min_gap`          | non-negative int    | requests required between switches (default 3)                          |
+| `strong_terms`     | array of strings    | task-routing vocabulary that asks for `strong_model`; replaces the defaults |
+| `weak_terms`       | array of strings    | task-routing vocabulary that asks for `cheap_model`; replaces the defaults  |
 
 Example:
 
@@ -92,12 +165,17 @@ shell_tools = ["gem"]
 error_markers = ["Traceback", "FAILED", "error:", "Exception", "non-zero exit code"]
 big_output_chars = 4096
 min_gap = 7
+strong_terms = ["refactor", "race condition", "architecture"]
+weak_terms = ["typo", "rename", "docstring"]
 ```
 
-Validation is strict: unknown keys (including `profile`, `cheap_model` and
-`strong_model`) are rejected, each value must match its type (`bool` is not an
-integer here), and every error names the file, the key and the problem. A
-missing file raises `FileNotFoundError`; malformed TOML raises `ValueError`.
+Validation is strict: unknown keys (including `profile`, `cheap_model`,
+`strong_model` and `task_routing`) are rejected, each value must match its type
+(`bool` is not an integer here), and every error names the file, the key and the
+problem. Task routing and the two models are set on the command line or in the
+user config file, not in the router config file -- see
+[Task routing](#task-routing). A missing file raises `FileNotFoundError`;
+malformed TOML raises `ValueError`.
 
 ## Limits
 
@@ -105,6 +183,10 @@ missing file raises `FileNotFoundError`; malformed TOML raises `ValueError`.
   inspects arguments, command lines or output content to decide *what* a tool
   did -- content is consulted only for error markers and the size cap. A tool
   named `read` that actually edits files still routes.
+- **Task routing is a keyword match, not an understanding.** A user turn is
+  classified by substring-search of a fixed term list (see
+  [Task difficulty terms](#task-difficulty-terms)), so an unusual phrasing is
+  `unknown` and STAYs. It is opt-in for exactly this reason.
 - **Error markers.** Rule 2 uses `RouterConfig.error_markers` for every tool.
   The defaults differ by profile:
   - `legacy`: `Traceback`, `FAILED`, `error:` -- exactly v1;

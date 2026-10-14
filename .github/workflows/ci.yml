@@ -54,7 +54,12 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pip-audit cyclonedx-bom pip-licenses .
       - name: Known-vulnerability audit of installed dependencies
-        run: pip-audit --strict
+        run: |
+          # tamias itself is not on PyPI yet, so `pip-audit --strict` cannot
+          # resolve it and fails.  Audit the resolved third-party dependency
+          # set instead, excluding the project under test.
+          python -m pip freeze --exclude tamias > audit-requirements.txt
+          pip-audit --strict -r audit-requirements.txt
       - name: Software bill of materials
         run: cyclonedx-py environment --of json -o sbom.json
       - name: License report and copyleft check

@@ -8,7 +8,11 @@ schema.
 
 What it sends, and why each shape is here:
 
-* a **user turn** first and again later -- rule 1, the agent is planning;
+* a **user turn** first and again later -- rule 1, the agent is planning.  The
+  first carries strong-task wording (concurrency, deadlock, refactor) and the
+  second weak wording (rename, typo, docstring), so with ``--task-routing on``
+  those same turns ask for the strong and then the cheap model.  With task
+  routing off (the default) a user turn always stays put;
 * **tool results** from ``read``, ``bash`` and ``grep``, each preceded by an
   assistant message carrying the matching ``tool_calls`` entry, so the router
   resolves the tool name the way a real client would;
@@ -45,6 +49,13 @@ CHEAP_MODEL = "nvidia/nemotron-3.5-lightning:free"
 
 SYSTEM = "You are a coding agent working in a small Python project."
 USER = "Run the tests and fix every failing one. Do not edit anything under tests/."
+# The rewritten user turns that exercise opt-in task routing: the first asks for
+# hard work (strong-model terms), the second for light work (cheap-model terms).
+STRONG_PROMPT = (
+    "The cache keeps deadlocking under concurrency. Investigate the race and "
+    "refactor it so the writer lock is released before the network call."
+)
+WEAK_PROMPT = "Rename the helper to _slug and fix the typo in its docstring."
 
 TRACEBACK = (
     "Traceback (most recent call last):\n"
@@ -70,7 +81,7 @@ class Turn:
             # A fresh user turn follows a short assistant acknowledgement, which
             # is how a real client threads a second instruction into a session.
             messages.append({"role": "assistant", "content": f"on it ({step})"})
-            messages.append({"role": "user", "content": USER})
+            messages.append({"role": "user", "content": self.content or USER})
         else:
             call_id = f"call_{step}"
             messages.append(
@@ -92,13 +103,13 @@ class Turn:
 
 # The session, in order.  Step numbers below are 1-based request indices.
 PLAN: tuple[Turn, ...] = (
-    Turn("user turn", "user"),
+    Turn("user turn: strong", "user", content=STRONG_PROMPT),
     Turn("read", "tool", "read", "def slugify(s): ..."),
     Turn("read", "tool", "read", "def total(items): ..."),
     Turn("read", "tool", "read", "def fizzbuzz(n): ..."),
     Turn("bash", "tool", "bash", "7 failed in 0.03s"),
     Turn("read", "tool", "read", "def word_count(s): ..."),
-    Turn("user turn", "user"),
+    Turn("user turn: weak", "user", content=WEAK_PROMPT),
     Turn("grep, failing", "tool", "grep", TRACEBACK),
     Turn("bash", "tool", "bash", "FAILED tests/test_slug.py::test_slugify"),
     Turn("read", "tool", "read", "def median(xs): ..."),

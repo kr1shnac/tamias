@@ -373,9 +373,7 @@ def register_routes(
     stream, so there is no equivalent of the OpenAI ``stream_options`` opt-in.
     """
 
-    if router_mode == "active":
-        raise ValueError("active routing is disabled for the public alpha; use shadow or off")
-    if router_mode not in ("shadow", "off"):
+    if router_mode not in ("shadow", "active", "off"):
         raise ValueError(f"unknown router mode: {router_mode}")
 
     base = upstream_url.rstrip("/")

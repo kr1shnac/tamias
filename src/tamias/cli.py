@@ -57,7 +57,7 @@ from tamias.types import Usage
 DEFAULT_URL = OPENROUTER_MODELS_URL
 
 ESTIMATE_LABEL = "estimate; ignores cache rebuild cost; not measured"
-ROUTER_MODES = ("shadow", "off")
+ROUTER_MODES = ("shadow", "active", "off")
 SIMULATED_LABEL = "SIMULATED PRICES, NOT REAL SAVINGS"
 RUN_START_TIMEOUT_SECONDS = 15
 RUN_STOP_TIMEOUT_SECONDS = 5
@@ -86,6 +86,7 @@ COST_COLUMNS = ("computed_list_cost_usd", "cost_usd", "cost", "usd")
 PRICE_SHEET_COLUMNS = ("price_sheet",)
 PRICE_SIMULATED_COLUMNS = ("price_simulated",)
 DECISION_COLUMNS = ("decision_action", "decision")
+DECISION_TARGET_COLUMNS = ("decision_target_model",)
 MODEL_USED_COLUMNS = ("model_used", "model")
 
 
@@ -185,6 +186,42 @@ def _would_switch(row: dict[str, Any]) -> bool:
     return isinstance(action, str) and action.strip().upper() == "SWITCH"
 
 
+def _switch_target(row: dict[str, Any]) -> str | None:
+    """The model a SWITCH decision named, or None when the log recorded none.
+
+    Rows written before ``decision_target_model`` existed carry no direction.
+    That absence is not evidence of a switch to the cheap model, so it is kept
+    separate from either direction rather than counted as one.
+    """
+    raw = _pick(row, DECISION_TARGET_COLUMNS)
+    return raw if isinstance(raw, str) and raw else None
+
+
+def _print_switch_directions(
+    prefix: str, switched: int, to_cheap: int, to_strong: int, unknown: int
+) -> None:
+    """Print how the switched requests split, never inventing a zero.
+
+    ``prefix`` is the sentence stem, e.g. ``requests shadow mode would have
+    switched``.  A log whose switched rows all lack a target model has an
+    UNKNOWN split, not a zero one, and is reported as such.
+    """
+    if switched == 0:
+        print(f"{prefix} to the cheap model: 0")
+        print(f"{prefix} back to the strong model: 0")
+        return
+    if unknown == switched:
+        print(
+            f"{prefix} by direction: UNKNOWN "
+            f"(all {switched} switched requests recorded no target model)"
+        )
+        return
+    print(f"{prefix} to the cheap model: {to_cheap}")
+    print(f"{prefix} back to the strong model: {to_strong}")
+    if unknown:
+        print(f"{prefix} with an unknown direction: {unknown} (no target model recorded)")
+
+
 def _count(row: dict[str, Any], name: str) -> int | None:
     raw = row.get(name)
     if raw is None or isinstance(raw, bool) or not isinstance(raw, int):
@@ -257,6 +294,9 @@ def report(db_path: str, prices_path: str) -> None:
     known_total = 0.0
     unknown_costs = 0
     switched = 0
+    switched_to_cheap = 0
+    switched_to_strong = 0
+    switched_target_unknown = 0
     saved = 0.0
     unpriced = 0
     with_counts = 0
@@ -283,6 +323,13 @@ def report(db_path: str, prices_path: str) -> None:
             pass
         else:
             switched += 1
+            target = _switch_target(row)
+            if target is None or cheap is None:
+                switched_target_unknown += 1
+            elif target == cheap:
+                switched_to_cheap += 1
+            else:
+                switched_to_strong += 1
             delta = _saving(row, sheet, cheap)
             if delta is None:
                 unpriced += 1
@@ -374,14 +421,34 @@ def report(db_path: str, prices_path: str) -> None:
         if isinstance(mode, str) and mode
     }
     if router_modes == {"active"}:
-        print(f"requests routed to the cheap model: {switched}")
+        _print_switch_directions(
+            "requests routed",
+            switched,
+            switched_to_cheap,
+            switched_to_strong,
+            switched_target_unknown,
+        )
     elif len(router_modes) > 1:
         print(
             "requests shadow mode would have switched: "
             f"{switched} (mixed/historical router modes)"
         )
+        _print_switch_directions(
+            "requests shadow mode would have switched",
+            switched,
+            switched_to_cheap,
+            switched_to_strong,
+            switched_target_unknown,
+        )
     else:
         print(f"requests shadow mode would have switched: {switched}")
+        _print_switch_directions(
+            "requests shadow mode would have switched",
+            switched,
+            switched_to_cheap,
+            switched_to_strong,
+            switched_target_unknown,
+        )
 
     billed_values: list[float] = []
     reconciled: list[tuple[float, float]] = []
@@ -597,6 +664,15 @@ def _resolve_router_mode(args: argparse.Namespace, cfg: Config) -> str:
     return str(mode)
 
 
+def _resolve_task_routing(args: argparse.Namespace, cfg: Config) -> bool:
+    """Precedence: --task-routing flag > task_routing config key > off."""
+    if _flag_given(args, "--task-routing"):
+        return args.task_routing == "on"
+    if cfg.task_routing is not None:
+        return bool(cfg.task_routing)
+    return args.task_routing == "on"
+
+
 def _resolve_tls(cert: str | None, key: str | None) -> tuple[str | None, str | None]:
     """Validate the TLS certificate/key pair. Both or neither, and both exist."""
     if cert is None and key is None:
@@ -639,6 +715,7 @@ def config_command(args: argparse.Namespace) -> int:
         "port",
         "min_gap",
         "inject_usage",
+        "task_routing",
     ):
         value = getattr(cfg, key)
         if value is not None:
@@ -690,6 +767,40 @@ def serve(args: argparse.Namespace) -> int:
         args.cheap_model = cfg.cheap_model
     if not _flag_given(args, "--strong-model") and cfg.strong_model is not None:
         args.strong_model = cfg.strong_model
+    if not _flag_given(args, "--middle-model") and cfg.middle_model is not None:
+        args.middle_model = cfg.middle_model
+
+    args.task_routing = "on" if _resolve_task_routing(args, cfg) else "off"
+    if args.task_routing == "on":
+        missing = [
+            flag
+            for flag, value in (
+                ("--strong-model", args.strong_model),
+                ("--cheap-model", args.cheap_model),
+            )
+            if not value
+        ]
+        if missing:
+            print(
+                "tamias serve: --task-routing on requires both --strong-model and "
+                f"--cheap-model; missing {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 2
+
+    if getattr(args, "task_routing_binary", False) and args.task_routing != "on":
+        print(
+            "tamias serve: --task-routing-binary requires --task-routing on",
+            file=sys.stderr,
+        )
+        return 2
+
+    if args.middle_model and args.task_routing != "on":
+        print(
+            "tamias serve: --middle-model requires --task-routing on",
+            file=sys.stderr,
+        )
+        return 2
 
     auth_token = args.auth_token or os.environ.get(AUTH_TOKEN_ENV)
     if not is_loopback(args.host) and auth_token is None:
@@ -934,8 +1045,14 @@ def _serve_router_config(args: argparse.Namespace) -> RouterConfig:
         error_markers=config.error_markers,
         big_output_chars=config.big_output_chars,
         effort_policy=args.effort_policy == "easy-low",
+        task_routing=getattr(args, "task_routing", "off") == "on",
+        binary_task_routing=getattr(args, "task_routing_binary", False),
+        strong_terms=config.strong_terms,
+        weak_terms=config.weak_terms,
+        middle_terms=config.middle_terms,
         cheap_model=args.cheap_model or config.cheap_model,
         strong_model=args.strong_model or config.strong_model,
+        middle_model=getattr(args, "middle_model", "") or config.middle_model,
         min_gap=args.min_gap if args.min_gap is not None else config.min_gap,
     )
 
@@ -961,16 +1078,35 @@ def _wait_for_proxy(process: subprocess.Popen[Any], port: int) -> bool:
     return False
 
 
-def _stop_proxy(process: subprocess.Popen[Any]) -> None:
+def _stop_proxy(process: subprocess.Popen[Any], port: int | None = None) -> None:
     """Stop the proxy without leaving a listener behind for a later command."""
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=RUN_STOP_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=RUN_STOP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    if port is not None:
+        _wait_for_port_closed(port)
+
+
+def _wait_for_port_closed(port: int) -> None:
+    """Wait until nothing accepts on the loopback port.
+
+    On Windows the kernel keeps a just-terminated listener accepting for a short
+    while after the process exits, so a caller that reconnects immediately can
+    still reach the dead proxy.  Polling here makes ``_stop_proxy`` honest about
+    the "no listener left behind" guarantee on every platform.
+    """
+    deadline = time.monotonic() + RUN_STOP_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                pass
+        except OSError:
+            return
+        time.sleep(0.02)
 
 
 def _reserve_run_db(db: str | None, project: str | None) -> str:
@@ -999,12 +1135,23 @@ def _reserve_run_db(db: str | None, project: str | None) -> str:
         return str(path)
 
 
+def _home_dir() -> Path:
+    """The user's home directory, honouring ``$HOME`` when it is set.
+
+    ``Path.home()`` ignores ``$HOME`` on Windows (it prefers ``USERPROFILE``);
+    respecting an explicit ``$HOME`` keeps the ``~/.tamias`` lookup portable
+    across platforms and test environments.
+    """
+    override = os.environ.get("HOME")
+    return Path(override) if override else Path.home()
+
+
 def _resolve_prices_path(explicit: str | None) -> Path | None:
     """The sheet `run` uses: the flag, else ./prices.toml, else ~/.tamias/prices.toml."""
     if explicit is not None:
         path = Path(explicit)
         return path if path.is_file() else None
-    home_sheet = Path.home() / ".tamias" / DEFAULT_PRICES_NAME
+    home_sheet = _home_dir() / ".tamias" / DEFAULT_PRICES_NAME
     for candidate in (Path(DEFAULT_PRICES_NAME), home_sheet):
         if candidate.is_file():
             return candidate
@@ -1055,6 +1202,8 @@ def run(args: argparse.Namespace) -> int:
         args.cheap_model,
         "--strong-model",
         args.strong_model,
+        "--middle-model",
+        args.middle_model,
     ]
     if args.mode:
         serve_command.extend(("--router-mode", args.mode))
@@ -1103,7 +1252,7 @@ def run(args: argparse.Namespace) -> int:
                         child_code = child_process.wait()
             if child_code is None:
                 child_code = 130
-        _stop_proxy(proxy_process)
+        _stop_proxy(proxy_process, port)
         try:
             report(db, str(prices_path))
         except (OSError, ValueError, sqlite3.DatabaseError) as exc:
@@ -1112,7 +1261,7 @@ def run(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 130
     finally:
-        _stop_proxy(proxy_process)
+        _stop_proxy(proxy_process, port)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1170,7 +1319,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--router-mode",
         choices=ROUTER_MODES,
         default="shadow",
-        help="shadow records the routing decision; off disables routing (default: shadow)",
+        help="shadow records the routing decision, active also applies it; "
+        "off disables routing (default: shadow)",
     )
     serve_parser.add_argument(
         "--effort-policy",
@@ -1192,6 +1342,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     serve_parser.add_argument(
         "--strong-model", default="", help="model the agent is expected to start on"
+    )
+    serve_parser.add_argument(
+        "--middle-model",
+        default="",
+        help="with --task-routing on, the model everyday (middle) turns go to; "
+        "setting it turns routing three-way (strong/middle/cheap)",
+    )
+    serve_parser.add_argument(
+        "--task-routing",
+        choices=("off", "on"),
+        default="off",
+        help="route each user turn to the strong or cheap model by its text "
+        "(default: off); on requires both --strong-model and --cheap-model",
+    )
+    serve_parser.add_argument(
+        "--task-routing-binary",
+        action="store_true",
+        help="with --task-routing on, never leave a user turn unclassified: "
+        "words that match no strong/weak term fall to a heuristic instead of "
+        "staying put (default: off)",
     )
     serve_parser.add_argument(
         "--min-gap",
@@ -1249,6 +1419,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--project")
     run_parser.add_argument("--cheap-model", default="")
     run_parser.add_argument("--strong-model", default="")
+    run_parser.add_argument("--middle-model", default="")
     run_parser.add_argument("--db", help="new sqlite request log path")
     run_parser.add_argument(
         "--prices",

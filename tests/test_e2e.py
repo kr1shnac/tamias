@@ -449,6 +449,168 @@ def test_serve_fails_cleanly_on_a_missing_price_sheet(db_path: Path) -> None:
         cli.build_serve_app(UPSTREAM_URL, str(db_path / "nope.toml"), str(db_path))
 
 
+# --- --task-routing, end to end through `tamias serve`'s own wiring -----------
+#
+# This is the offline rehearsal of the live demo, mirroring
+# demo/dry_run_client.py's request shapes: the app is exactly what
+# `tamias serve --router-mode active --task-routing on --cheap-model CHEAP
+# --strong-model STRONG` builds, the upstream is the suite's mock reached through
+# the in-process transport (no socket), and the two user turns are the prompts
+# the router classifies.
+
+WEAK_PROMPT = "Rename the variable and fix the typo in the docstring."
+STRONG_PROMPT = "Investigate the concurrency deadlock and refactor the architecture."
+
+# What each turn asks for and what task routing must do with it.  The requested
+# model is deliberately the *opposite* of the routed one, so a row only reads as
+# switched when model_used differs from model_requested.
+TASK_ROUTING_TURNS: tuple[tuple[str, str, str, str], ...] = (
+    (STRONG, WEAK_PROMPT, CHEAP, "weak"),
+    (CHEAP, STRONG_PROMPT, STRONG, "strong"),
+)
+
+
+def _serve_task_routing_app(
+    router_mode: str, upstream: FastAPI, db_path: Path, prices_path: Path
+) -> Any:
+    """Build the serve app the way the CLI does, task routing on."""
+    args = cli.build_parser().parse_args(
+        [
+            "serve",
+            "--upstream",
+            UPSTREAM_URL,
+            "--prices",
+            str(prices_path),
+            "--db",
+            str(db_path),
+            "--router-mode",
+            router_mode,
+            "--task-routing",
+            "on",
+            "--cheap-model",
+            CHEAP,
+            "--strong-model",
+            STRONG,
+            "--min-gap",
+            "0",
+        ]
+    )
+    return cli.build_serve_app(
+        UPSTREAM_URL,
+        str(prices_path),
+        str(db_path),
+        router_mode,
+        cheap_model=CHEAP,
+        strong_model=STRONG,
+        min_gap=0,
+        router_config=cli._serve_router_config(args),
+        transport=StreamingASGITransport(upstream),
+    )
+
+
+async def _run_task_routing_turns(
+    router_mode: str, upstream: FastAPI, db_path: Path, prices_path: Path
+) -> list[dict[str, Any]]:
+    """Send the weak then the strong user turn and return what the proxy logged."""
+    app = _serve_task_routing_app(router_mode, upstream, db_path, prices_path)
+    session_id = f"task-routing-{router_mode}"
+    try:
+        async with httpx.AsyncClient(
+            transport=StreamingASGITransport(app), base_url=PROXY_URL, timeout=None
+        ) as client:
+            for model, prompt, _target, _kind in TASK_ROUTING_TURNS:
+                body = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+                response = await client.post(
+                    CHAT_PATH,
+                    content=json.dumps(body, separators=(",", ":")).encode(),
+                    headers={
+                        "content-type": "application/json",
+                        "x-tamias-session": session_id,
+                    },
+                )
+                assert response.status_code == 200, response.text
+        return [dict(row) for row in app.state.store.rows()]
+    finally:
+        app.state.store.close()
+
+
+async def test_active_task_routing_rewrites_both_directions(
+    upstream: FastAPI, db_path: Path, prices_path: Path
+) -> None:
+    """A weak turn runs cheap and a strong turn runs strong, each a real rewrite."""
+    rows = await _run_task_routing_turns("active", upstream, db_path, prices_path)
+
+    assert len(rows) == len(TASK_ROUTING_TURNS)
+    for row, (requested, _prompt, target, _kind) in zip(
+        rows, TASK_ROUTING_TURNS, strict=True
+    ):
+        assert row["router_mode"] == "active"
+        assert row["model_requested"] == requested
+        assert row["decision_action"] == "SWITCH"
+        assert row["decision_target_model"] == target
+        # The upstream ran the routed model, so the log shows a real switch in
+        # both directions: strong -> cheap, then cheap -> strong.
+        assert row["model_used"] == target
+        assert row["model_used"] != row["model_requested"]
+
+
+async def test_shadow_task_routing_records_only(
+    upstream: FastAPI, db_path: Path, prices_path: Path
+) -> None:
+    """Shadow still records the decision and forwards every body untouched."""
+    rows = await _run_task_routing_turns("shadow", upstream, db_path, prices_path)
+
+    assert len(rows) == len(TASK_ROUTING_TURNS)
+    for row in rows:
+        assert row["router_mode"] == "shadow"
+        # The whole point of shadow: no request is rewritten, even the one it
+        # would have switched.
+        assert row["model_used"] == row["model_requested"]
+    # The first, weak turn is still recorded as a SWITCH with a cheap target.
+    assert rows[0]["decision_action"] == "SWITCH"
+    assert rows[0]["decision_target_model"] == CHEAP
+
+
+async def test_active_task_routing_repeats_a_kind_on_the_same_model(
+    upstream: FastAPI, db_path: Path, prices_path: Path
+) -> None:
+    """Three weak turns in a row all run cheap, though every one asks for strong.
+
+    A STAY that only "keeps the session" would forward the client's requested
+    strong model on the second weak turn and silently undo the route; the router
+    must rewrite that request back to the cheap model instead.
+    """
+    app = _serve_task_routing_app("active", upstream, db_path, prices_path)
+    try:
+        async with httpx.AsyncClient(
+            transport=StreamingASGITransport(app), base_url=PROXY_URL, timeout=None
+        ) as client:
+            for _ in range(3):
+                body = {
+                    "model": STRONG,
+                    "messages": [{"role": "user", "content": WEAK_PROMPT}],
+                }
+                response = await client.post(
+                    CHAT_PATH,
+                    content=json.dumps(body, separators=(",", ":")).encode(),
+                    headers={
+                        "content-type": "application/json",
+                        "x-tamias-session": "task-routing-repeats",
+                    },
+                )
+                assert response.status_code == 200, response.text
+        rows = [dict(row) for row in app.state.store.rows()]
+    finally:
+        app.state.store.close()
+
+    assert len(rows) == 3
+    for row in rows:
+        assert row["model_requested"] == STRONG
+        assert row["model_used"] == CHEAP
+        assert row["decision_action"] == "SWITCH"
+        assert row["decision_target_model"] == CHEAP
+
+
 # --- --inject-usage, end to end through `tamias serve`'s own app builder ------
 
 
