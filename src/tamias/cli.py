@@ -341,6 +341,20 @@ def _count(row: dict[str, Any], name: str) -> int | None:
     return int(raw)
 
 
+def _http_status(row: dict[str, Any]) -> int | None:
+    """The upstream HTTP status recorded for this row, or None if it is not one.
+
+    The ledger's ``status`` column is TEXT (the proxy writes ``str(status)``),
+    so a row that predates the column or carries anything but a code yields
+    None rather than a guessed number.
+    """
+    raw = row.get("status")
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 def _usage(row: dict[str, Any]) -> Usage:
     return Usage(
         input_tokens=_count(row, "input_tokens"),
@@ -768,6 +782,28 @@ def report(
         )
     if passthrough_failures:
         print(f"passthrough failures (count-only): {passthrough_failures}")
+
+    # A chat row whose upstream refused (402/403/429, or any other >= 400) is
+    # stored with that code in ``status`` but no failure_* pair: the request
+    # never reached a usable response, so it is invisible to both the cost
+    # total and the "receipt incomplete" line above.  Count it here, and only
+    # over metered rows -- a passthrough row prices nothing, so its status is
+    # not evidence about a receipt.
+    upstream_error_counts = Counter(
+        code
+        for row in metered_rows
+        if (code := _http_status(row)) is not None and code >= 400
+    )
+    upstream_error_line = (
+        "upstream errors (HTTP >= 400, metered requests): "
+        f"{sum(upstream_error_counts.values())} of {len(metered_rows)}"
+    )
+    if upstream_error_counts:
+        breakdown = ", ".join(
+            f"{code}: {upstream_error_counts[code]}" for code in sorted(upstream_error_counts)
+        )
+        upstream_error_line += f" ({breakdown})"
+    print(upstream_error_line)
 
     if billed_values:
         print(
