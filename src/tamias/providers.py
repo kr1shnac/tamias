@@ -187,6 +187,15 @@ class Provider:
     key_source: str = ""
     """Where the secret came from: ``env:VAR``, ``command``, or empty."""
 
+    key_ref: str = ""
+    """The source the catalogue *declares*: ``env:VAR``, ``command``, or empty.
+
+    Kept apart from :attr:`key_source` because a credential that failed to
+    resolve has no source yet still has a declared one.  ``tamias doctor`` names
+    this so an operator knows *which* variable or command is missing; it never
+    holds the secret itself.
+    """
+
     discover: str = "all"
     """``all`` takes every discovered id; ``listed`` takes only ``models``."""
 
@@ -459,6 +468,12 @@ def _parse_provider(
             "otherwise the provider would offer no models at all"
         )
 
+    key_ref = ""
+    if api_key_env.strip():
+        key_ref = f"env:{api_key_env.strip()}"
+    elif api_key_command.strip():
+        key_ref = "command"
+
     seen.add(name)
     provider = Provider(
         name=name,
@@ -466,6 +481,7 @@ def _parse_provider(
         effort_style=effort_style.strip(),
         auth=auth,
         key_source="",
+        key_ref=key_ref,
         discover=discover,
         models=tuple(model.strip() for model in models),
     )
@@ -545,6 +561,7 @@ def load_providers(
                 effort_style=parsed.effort_style,
                 auth=parsed.auth,
                 key_source=source,
+                key_ref=parsed.key_ref,
                 discover=parsed.discover,
                 models=parsed.models,
             )

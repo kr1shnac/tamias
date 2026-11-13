@@ -2896,17 +2896,25 @@ def doctor(
     online: bool,
     upstream: str,
     explicit: bool = True,
+    providers: Path | None = None,
+    registry: Path | None = None,
     today: date | None = None,
     opener: Callable[..., Any] = urlopen,
     port_checker: Callable[[int], bool] | None = None,
+    provider_runner: Callable[[str], str] | None = None,
 ) -> int:
     """Print local readiness checks without contacting an upstream by default.
 
     Exit code is a contract: **0 = ready, 1 = a blocking problem**. ``FAIL``
-    lines (unsupported Python, an unwritable DB directory, a busy port) set the
-    exit code; ``WARN`` lines (a stale price sheet, a missing API key, an
-    unreachable upstream) do not, so a WARN-only run still exits 0 and is safe
-    to chain with ``&&``.
+    lines (unsupported Python, an unwritable DB directory, a busy port that is
+    not tamias itself) set the exit code; ``WARN`` lines (a stale price sheet, a
+    missing API key, an unreachable upstream) do not, so a WARN-only run still
+    exits 0 and is safe to chain with ``&&``.
+
+    ``providers`` and ``registry`` default to the operator's files under
+    ``~/.tamias`` when those exist.  A provider credential's *source* is named
+    (the environment variable or the command) and whether it resolved; the
+    secret itself is never printed.
     """
     blocking = False
     python_version = (sys.version_info.major, sys.version_info.minor)
@@ -2977,17 +2985,64 @@ def doctor(
 
     try:
         available = port_checker(port) if port_checker else _port_is_free(port)
-        if not available:
-            raise OSError
-        print(f"OK Port: {port} free")
     except OSError:
-        print(f"FAIL Port: {port} in use")
+        available = False
+    if available:
+        print(f"OK Port: {port} free")
+    elif _serves_tamias(port, opener):
+        print(f"OK Port: {port} in use; Tamias is already running on this port")
+    else:
+        print(f"FAIL Port: {port} in use by another process")
         blocking = True
 
-    if os.getenv("OPENROUTER_API_KEY"):
-        print("OK OPENROUTER_API_KEY: set")
-    else:
-        print("WARN OPENROUTER_API_KEY: missing")
+    provider_file = providers
+    if provider_file is None:
+        candidate = default_providers_path()
+        provider_file = candidate if candidate.exists() else None
+    catalogue = None
+    if provider_file is not None:
+        try:
+            catalogue = load_providers(
+                provider_file, runner=provider_runner, missing_ok=providers is None
+            )
+        except ProviderError as exc:
+            print(f"WARN Providers: {exc}")
+        else:
+            if len(catalogue) == 0:
+                print(f"WARN Providers: {provider_file} declares no providers")
+            for provider in catalogue.all():
+                if provider.auth == "none":
+                    print(f"OK Provider {provider.name}: no credential needed")
+                elif provider.configured:
+                    print(
+                        f"OK Provider {provider.name}: "
+                        f"key source {provider.key_source or provider.key_ref}, resolves"
+                    )
+                else:
+                    print(
+                        f"WARN Provider {provider.name}: "
+                        f"key source {provider.key_ref or 'none'}, does not resolve"
+                    )
+
+    # With a provider catalogue, its own lines above are the truth: the key may
+    # come from a command, so a missing OPENROUTER_API_KEY is not a finding.
+    if catalogue is None:
+        if os.getenv("OPENROUTER_API_KEY"):
+            print("OK OPENROUTER_API_KEY: set")
+        else:
+            print("WARN OPENROUTER_API_KEY: missing")
+
+    registry_file = registry
+    if registry_file is None:
+        candidate = default_registry_path()
+        registry_file = candidate if candidate.exists() else None
+    if registry_file is not None:
+        try:
+            catalogue_models = load_registry(registry_file)
+        except (OSError, ValueError) as exc:
+            print(f"WARN Registry: {exc}")
+        else:
+            print(f"OK Registry: {registry_file} ({len(catalogue_models)} models)")
 
     if online:
         try:
@@ -3003,6 +3058,28 @@ def _port_is_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", port))
     return True
+
+
+def _serves_tamias(port: int, opener: Callable[..., Any]) -> bool:
+    """Whether the listener on ``port`` answers ``/limits`` the way tamias does.
+
+    A free port needs no answer; a busy one is either this gateway (fine) or
+    some unrelated process (a FAIL).  Only the document's shape is read -- no
+    secret, base URL or model list is needed to recognise it.
+    """
+    try:
+        with opener(
+            f"http://127.0.0.1:{port}/limits",
+            timeout=DOCTOR_ONLINE_TIMEOUT_SECONDS,
+        ) as response:
+            payload = json.load(response)
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and isinstance(payload.get("providers"), list)
+        and isinstance(payload.get("pool"), dict)
+    )
 
 
 def _serve_router_config(args: argparse.Namespace) -> RouterConfig:
@@ -3885,6 +3962,16 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_parser.add_argument(
         "--online", action="store_true", help="also check upstream reachability"
     )
+    doctor_parser.add_argument(
+        "--providers",
+        default=None,
+        help="provider catalogue to check (default: ~/.tamias/providers.toml when present)",
+    )
+    doctor_parser.add_argument(
+        "--registry",
+        default=None,
+        help="model registry to check (default: ~/.tamias/models.toml when present)",
+    )
 
     prune_parser = sub.add_parser("prune", help="delete old rows from the request log")
     prune_parser.add_argument("--db", required=True, help="path to the proxy sqlite log")
@@ -4577,6 +4664,8 @@ def main(argv: list[str] | None = None) -> int:
             online=args.online,
             upstream=args.upstream,
             explicit=_flag_given(args, "--prices"),
+            providers=Path(args.providers) if args.providers else None,
+            registry=Path(args.registry) if args.registry else None,
         )
     if args.command == "prune":
         try:
