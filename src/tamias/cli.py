@@ -938,6 +938,7 @@ def build_serve_app(
     effort_style: str = "openrouter",
     effort_mode: str = "off",
     registry: Registry | None = None,
+    models_registry: Registry | None = None,
     keys_db: str | None = None,
     auth_token: str | None = None,
     max_body_bytes: int | None = None,
@@ -983,6 +984,7 @@ def build_serve_app(
         effort_style=effort_style,
         effort_mode=effort_mode,
         registry=registry,
+        models_registry=models_registry,
         key_store=key_store,
         auth_token=auth_token,
         max_body_bytes=max_body_bytes,
@@ -1384,6 +1386,10 @@ def serve(args: argparse.Namespace) -> int:
     # Discovery and the limit ledger.  A deployment with no provider file keeps
     # today's single-upstream behaviour exactly.
     registry = _load_registry(args)
+    # GET /v1/models answers from what the operator declared, not from what
+    # discovery added to the routing pool: remember the declared registry before
+    # the merge below grows it.
+    declared_registry = registry
     if len(catalogue) and getattr(args, "discover", True):
         report = discovery_mod.discover(catalogue)
         registry = discovery_mod.merge_into(registry, report)
@@ -1484,6 +1490,7 @@ def serve(args: argparse.Namespace) -> int:
         effort_style=args.effort_style,
         effort_mode=args.effort_mode,
         registry=registry,
+        models_registry=declared_registry,
         keys_db=args.keys_db,
         auth_token=auth_token,
         max_body_bytes=max_body_bytes,

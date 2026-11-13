@@ -13,6 +13,7 @@ and no real credential exists.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -196,6 +197,12 @@ async def post(app: Any, model: str, **body: Any) -> httpx.Response:
         )
 
 
+async def get(app: Any, path: str = "/v1/models") -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://tamias.local") as client:
+        return await client.get(path)
+
+
 async def test_each_model_reaches_its_own_provider_with_its_own_key(recorder, ):
     store = FakeStore()
     app = build(recorder, store)
@@ -328,6 +335,126 @@ async def test_the_limits_endpoint_reports_providers_and_cooldowns_without_secre
     assert document["cooling_down"][0]["model"] == MODEL_A
     assert document["cooling_down"][0]["remaining_seconds"] > 0
     assert "openrouter-secret" not in json.dumps(document)
+
+
+async def test_the_models_endpoint_lists_the_configured_registry(recorder):
+    store = FakeStore()
+    app = build(recorder, store)
+
+    response = await get(app)
+
+    assert response.status_code == 200
+    document = response.json()
+    assert document["object"] == "list"
+    assert {entry["id"]: entry["owned_by"] for entry in document["data"]} == {
+        MODEL_A: "openrouter",
+        MODEL_B: "nvidia",
+    }
+    assert all(entry["object"] == "model" for entry in document["data"])
+    assert recorder.requests == []
+
+
+async def test_the_models_endpoint_names_no_credential_url_or_price(recorder):
+    app = build(recorder, FakeStore())
+
+    text = (await get(app)).text
+
+    for forbidden in (
+        "openrouter-secret",
+        "nvidia-secret",
+        "https://",
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+        "base_url",
+        "price",
+        "token",
+        "key",
+        "secret",
+    ):
+        assert forbidden not in text
+
+
+async def test_the_models_endpoint_omits_an_unconfigured_providers_models():
+    recorder = Recorder()
+    catalogue_without_nvidia_credential = ProviderCatalogue(
+        providers={
+            PROVIDER_A.name: PROVIDER_A,
+            PROVIDER_B.name: replace(PROVIDER_B, key_source=""),
+        },
+        credentials={PROVIDER_A.name: Credential("openrouter-secret")},
+    )
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        FakeStore(),
+        sheet(),
+        "shadow",
+        registry=registry(),
+        providers=catalogue_without_nvidia_credential,
+        limits=LimitLedger(":memory:"),
+        transport=httpx.MockTransport(recorder),
+    )
+
+    document = (await get(app)).json()
+
+    # NVIDIA's key is missing, so its model is not offered even though the
+    # registry declares it.
+    assert [entry["id"] for entry in document["data"]] == [MODEL_A]
+
+
+async def test_the_models_endpoint_writes_no_ledger_row():
+    store = FakeStore()
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet(),
+        "shadow",
+        registry=registry(),
+        providers=catalogue(),
+        limits=LimitLedger(":memory:"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True})),
+    )
+
+    # The catch-all still logs one count-only row, which is what makes the
+    # assertion below about *this* route meaningful.
+    await get(app, "/v1/anything")
+    assert len(store.rows) == 1
+
+    await get(app)
+
+    assert len(store.rows) == 1
+
+
+async def test_a_single_upstream_still_answers_models_from_the_upstream():
+    """No provider catalogue means the legacy relay, unchanged: the upstream's
+    own answer is passed through verbatim.  A local list here would hide the
+    upstream's models from a client that expects them.
+    """
+    seen: list[httpx.Request] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"id": "upstream-model", "object": "model", "owned_by": "upstream"}],
+            },
+        )
+
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        FakeStore(),
+        sheet(),
+        "shadow",
+        registry=registry(),
+        transport=httpx.MockTransport(responder),
+    )
+
+    response = await get(app)
+
+    assert response.status_code == 200
+    assert response.json()["data"][0]["id"] == "upstream-model"
+    assert [request.url.path for request in seen] == ["/v1/models"]
 
 
 async def test_a_published_request_quota_reaches_the_limits_endpoint():

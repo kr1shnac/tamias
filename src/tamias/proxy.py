@@ -903,6 +903,7 @@ def create_app(
     effort_style: str = "openrouter",
     effort_mode: str = "off",
     registry: Registry | None = None,
+    models_registry: Registry | None = None,
     key_store: KeyStore | None = None,
     request_ceiling_usd: object = None,
     manifest: dict[str, Any] | None = None,
@@ -986,6 +987,13 @@ def create_app(
     app.state.effort_style = effort_style
     app.state.effort_mode = effort_mode
     app.state.registry = capabilities
+    # What GET /v1/models advertises.  ``registry`` is the routing universe
+    # (which discovery grows); the models endpoint answers from the registry the
+    # operator declared, so a provider's discovered catalogue cannot silently
+    # become this deployment's offer.
+    app.state.models_registry = (
+        capabilities if models_registry is None else models_registry
+    )
     app.state.key_store = key_store
     app.state.providers = catalogue
     app.state.limits = limit_ledger
@@ -1550,6 +1558,34 @@ def create_app(
         except manifest_mod.ManifestError as exc:
             return _policy_unavailable(str(exc))
         return JSONResponse(verified)
+
+    if len(catalogue):
+        @app.get("/v1/models")
+        async def list_models() -> Response:
+            """The operator's declared models, one entry per configured provider.
+
+            A provider catalogue has no single upstream that could answer this
+            question, so the gateway answers it from the registry it was given
+            at start-up.  Only entries whose provider holds a credential are
+            listed (an unconfigured provider serves nothing), and only the
+            declared registry is consulted: the ids discovery merged in are
+            facts about a provider's catalogue, not a statement about what this
+            deployment offers.  A model entry names an id and its owner and
+            nothing else -- no key, no base URL, no price -- and the call is a
+            read that writes no ledger row.
+            """
+            declared = getattr(app.state, "models_registry", None)
+            if declared is None:
+                declared = capabilities
+            data = []
+            for info in declared.all():
+                provider = catalogue.get(info.provider)
+                if provider is None or not provider.configured:
+                    continue
+                data.append(
+                    {"id": info.id, "object": "model", "owned_by": provider.name}
+                )
+            return JSONResponse({"object": "list", "data": data})
 
     @app.get("/limits")
     async def limits_status(
