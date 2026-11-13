@@ -1343,6 +1343,7 @@ def create_app(
         failure_stage: str | None,
         failure_type: str | None,
         route: str,
+        path: object,
     ) -> None:
         """The synchronous half of :func:`record`: price it, then append it."""
         cost = pricing.compute_cost(model_used, usage, sheet)
@@ -1370,6 +1371,7 @@ def create_app(
             failure_type=failure_type,
             router_mode=router_mode,
             route=route,
+            path=path,
         )
 
     async def record(
@@ -1387,6 +1389,7 @@ def create_app(
         failure_stage: str | None = None,
         failure_type: str | None = None,
         route: str = "chat",
+        path: object = None,
     ) -> None:
         """Append this request's ledger row.
 
@@ -1420,6 +1423,7 @@ def create_app(
                 failure_stage,
                 failure_type,
                 route,
+                path,
             )
         except Exception:
             logger.exception(
@@ -2197,6 +2201,8 @@ def create_app(
                 failure_stage=SETUP,
                 failure_type=classify_http_error(exc),
                 route="passthrough",
+                # The path alone: the query string stays out of the log.
+                path=request.url.path,
             )
             return _upstream_failure_response()
         await record(
@@ -2223,6 +2229,7 @@ def create_app(
             ),
             project=request.state.project,
             route="passthrough",
+            path=request.url.path,
         )
         return StreamingResponse(
             relay(upstream),

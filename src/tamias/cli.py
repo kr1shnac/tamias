@@ -746,17 +746,28 @@ def report(
             if computed is not None:
                 reconciled.append((computed, billed_value))
 
+    metered_rows = [row for row in rows if row.get("route") != "passthrough"]
     fail_open = 0
+    passthrough_failures = 0
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if row.get("failure_stage") or row.get("failure_type"):
+        if not (row.get("failure_stage") or row.get("failure_type")):
+            continue
+        if row.get("route") == "passthrough":
+            # A passthrough row is count-only: it prices nothing, so its failure
+            # cannot make a metered receipt incomplete.  It is still counted,
+            # separately, rather than dropped.
+            passthrough_failures += 1
+        else:
             fail_open += 1
     if fail_open:
         print(
-            f"receipt incomplete: {fail_open} of {len(rows)} requests failed "
-            "upstream or streamed badly (fail-open events logged)"
+            f"receipt incomplete: {fail_open} of {len(metered_rows)} metered "
+            "requests failed upstream or streamed badly (fail-open events logged)"
         )
+    if passthrough_failures:
+        print(f"passthrough failures (count-only): {passthrough_failures}")
 
     if billed_values:
         print(

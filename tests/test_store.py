@@ -21,10 +21,12 @@ from tamias.store import (  # noqa: E402
     COLUMNS,
     EFFORT_VALUES,
     GENERATION_ID_MAX_CHARS,
+    PATH_MAX_CHARS,
     ROUTE_VALUES,
     Store,
     StoreError,
     sanitize_effort,
+    sanitize_path,
     sanitize_route,
 )
 from tamias.types import CostBreakdown, Decision, Usage  # noqa: E402
@@ -75,6 +77,7 @@ def log(
     effort_used: str | None = None,
     decision_target_effort: str | None = None,
     route: str | None = None,
+    path: object = None,
 ) -> int:
     return store.log_request(
         ts,
@@ -93,6 +96,7 @@ def log(
         effort_used=effort_used,
         decision_target_effort=decision_target_effort,
         route=route,
+        path=path,
     )
 
 
@@ -343,6 +347,7 @@ def test_columns_are_the_documented_set(store: Store) -> None:
         "failure_type",
         "router_mode",
         "route",
+        "path",
     )
 
 
@@ -430,10 +435,18 @@ def test_reopening_an_old_schema_adds_nullable_audit_columns(tmp_path: Path) -> 
             "status TEXT NOT NULL, decision_action TEXT NOT NULL, "
             "decision_target_model TEXT, decision_reason TEXT NOT NULL)"
         )
+        conn.execute(
+            "INSERT INTO requests (id, ts, session_id, model_requested, model_used, "
+            "price_sheet_date, status, decision_action, decision_reason, input_tokens) "
+            "VALUES (1, ?, 'session-old', 'model-a', 'model-a', ?, '200', 'STAY', "
+            "'old row', 5)",
+            (TS, SHEET_DATE),
+        )
 
     opened = Store(path)
     try:
         columns = {row[1] for row in opened._conn.execute("PRAGMA table_info(requests)")}
+        kept = opened.rows()
     finally:
         opened.close()
 
@@ -451,7 +464,12 @@ def test_reopening_an_old_schema_adds_nullable_audit_columns(tmp_path: Path) -> 
         "failure_type",
         "router_mode",
         "route",
+        "path",
     } <= columns
+    # The upgrade adds a NULL column; it does not lose the rows already there.
+    assert len(kept) == 1
+    assert kept[0]["input_tokens"] == 5
+    assert kept[0]["path"] is None
 
 
 def test_effort_fields_are_nullable_and_persisted(store: Store) -> None:
@@ -601,6 +619,68 @@ def test_sanitize_route_is_pure_and_type_tolerant() -> None:
     assert sanitize_route(True) is None
     assert sanitize_route(b"chat") is None
     assert sanitize_route("chat") == "chat"
+
+
+# --- path is a bare relayed path, never the query string, headers or body -----
+
+
+def test_a_passthrough_row_stores_the_path_it_relayed(store: Store) -> None:
+    log(store, route="passthrough", path="/v1/embeddings")
+
+    assert store.rows()[-1]["path"] == "/v1/embeddings"
+
+
+def test_a_metered_row_stores_no_path(store: Store) -> None:
+    log(store, route="chat")
+
+    assert store.rows()[-1]["path"] is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/v1/models?api_key=sk-or-v1-0123456789abcdef",
+        "/v1/models#fragment",
+        "/v1/models ",
+        "authorization: Bearer sk-or-v1-0123456789abcdef",
+        '{"prompt":"SECRET-PROMPT"}',
+        "v1/models",
+        "",
+        "/v1/" + "a" * PATH_MAX_CHARS,
+        None,
+        123,
+        ["/v1/models"],
+    ],
+    ids=[
+        "query-string",
+        "fragment",
+        "trailing-space",
+        "header",
+        "body",
+        "not-absolute",
+        "empty",
+        "too-long",
+        "none-value",
+        "not-a-string",
+        "not-a-scalar",
+    ],
+)
+def test_a_path_that_is_not_a_bare_path_is_stored_as_null(
+    store: Store, value: object
+) -> None:
+    log(store, route="passthrough", path=value)
+
+    (row,) = store.rows()
+    assert row["path"] is None
+
+
+def test_sanitize_path_is_pure_and_type_tolerant() -> None:
+    assert sanitize_path(None) is None
+    assert sanitize_path(True) is None
+    assert sanitize_path(b"/v1/models") is None
+    assert sanitize_path("/v1/models?stream=true") is None
+    assert sanitize_path("/v1/models") == "/v1/models"
+    assert sanitize_path("/v1/threads/abc%20def") == "/v1/threads/abc%20def"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")

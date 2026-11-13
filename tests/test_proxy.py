@@ -761,7 +761,7 @@ async def test_non_object_json_body_returns_400(
 async def test_other_paths_and_methods_pass_through(
     client: httpx.AsyncClient, store: FakeStore
 ) -> None:
-    listing = await client.get("/v1/models")
+    listing = await client.get("/v1/models?limit=1")
     assert listing.status_code == 200
     assert listing.json()["echo"]["path"] == "/v1/models"
     assert listing.json()["echo"]["method"] == "GET"
@@ -779,8 +779,23 @@ async def test_other_paths_and_methods_pass_through(
     # relayed and never priced, but it can no longer leave the ledger invisible
     # (F-12).  The rows carry no token counts and no cost.
     assert [row["route"] for row in store.rows] == ["passthrough"] * 3
+    # The path is recorded so a count-only row can be told apart; the query
+    # string above is not part of it.
+    assert [row["path"] for row in store.rows] == [
+        "/v1/models",
+        "/v1/embeddings",
+        "/v1/threads/abc",
+    ]
     assert all(row["usage"].input_tokens is None for row in store.rows)
     assert all(row["cost"].usd is None for row in store.rows)
+
+
+async def test_a_metered_row_carries_no_path(
+    client: httpx.AsyncClient, store: FakeStore
+) -> None:
+    await client.post("/v1/chat/completions", content=make_body("gpt-mock"))
+
+    assert store.last["path"] is None
 
 
 async def test_passthrough_response_is_relayed(client: httpx.AsyncClient) -> None:

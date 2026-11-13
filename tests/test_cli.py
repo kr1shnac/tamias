@@ -124,6 +124,8 @@ def log(
     model_requested: str = "gpt-4o",
     price_sheet: str | None = None,
     route: str | None = None,
+    failure_stage: str | None = None,
+    failure_type: str | None = None,
 ) -> None:
     store = Store(db)
     store.log_request(
@@ -143,6 +145,8 @@ def log(
         price_sheet=price_sheet,
         price_simulated=False if price_sheet is not None else None,
         route=route,
+        failure_stage=failure_stage,
+        failure_type=failure_type,
     )
     store.close()
 
@@ -203,6 +207,67 @@ def test_report_counts_passthrough_rows_without_pricing_them(
     assert code == 0
     assert "requests: 3" in out
     assert "passthrough requests (count-only, never priced): 2" in out
+
+
+def test_receipt_incomplete_counts_only_metered_rows(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A passthrough failure is not a gap in a receipt it never had.
+
+    The denominator is the metered requests, not every row: a count-only row
+    carries no cost, so counting it here made the receipt look far worse than
+    it was.
+    """
+    db = str(tmp_path / "log.db")
+    log(db, BIG, BIG_ON_STRONG, "STAY")
+    log(db, SMALL, SMALL_ON_STRONG, "STAY")
+    log(
+        db,
+        Usage(None, None, None, None),
+        None,
+        "STAY",
+        failure_stage="setup",
+        failure_type="connect_error",
+    )
+    log(db, Usage(None, None, None, None), None, "STAY", model_used="-", route="passthrough")
+    code, out = run(capsys, db, write_prices(tmp_path))
+    assert code == 0
+    assert "receipt incomplete: 1 of 3 metered requests" in out
+    assert "passthrough failures (count-only)" not in out
+
+
+def test_passthrough_failures_are_counted_separately(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Passthrough failures get their own count-only line, never the receipt's."""
+    db = str(tmp_path / "log.db")
+    log(db, BIG, BIG_ON_STRONG, "STAY")
+    log(db, SMALL, SMALL_ON_STRONG, "STAY")
+    log(
+        db,
+        Usage(None, None, None, None),
+        None,
+        "STAY",
+        model_used="-",
+        route="passthrough",
+        failure_stage="setup",
+        failure_type="connect_error",
+    )
+    log(
+        db,
+        Usage(None, None, None, None),
+        None,
+        "STAY",
+        model_used="-",
+        route="passthrough",
+        failure_stage="setup",
+        failure_type="transport",
+    )
+    code, out = run(capsys, db, write_prices(tmp_path))
+    assert code == 0
+    # No metered row failed, so there is no incomplete receipt to report.
+    assert "receipt incomplete" not in out
+    assert "passthrough failures (count-only): 2" in out
 
 
 def test_report_prints_unknown_when_any_cost_is_missing(
