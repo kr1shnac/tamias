@@ -69,6 +69,7 @@ from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from tamias import (
+    __version__,
     anthropic_adapter,
     candidates,
     pricing,
@@ -1042,6 +1043,12 @@ def create_app(
     if auth_token is not None or key_store is not None:
         @app.middleware("http")
         async def require_auth(request: Request, call_next: Any) -> Response:
+            # Liveness is public by design: the client polling /health is a
+            # monitor, not a caller spending a key, and it cannot hold the
+            # gateway's token.  Only this one GET is exempt; every other path
+            # still needs a credential when one is configured.
+            if request.method == "GET" and request.url.path == "/health":
+                return await call_next(request)
             header = request.headers.get("authorization", "")
             scheme, separator, credential = header.partition(" ")
             if not separator or scheme.lower() != "bearer":
@@ -1562,6 +1569,18 @@ def create_app(
         except manifest_mod.ManifestError as exc:
             return _policy_unavailable(str(exc))
         return JSONResponse(verified)
+
+    @app.get("/health")
+    async def health() -> Response:
+        """Liveness.  Answered here, in every mode, so a monitor's probe is not
+        relayed to a single upstream (which, in multi-provider mode, has no
+        route and answers 502) and writes no ledger row.
+
+        The body is deliberately minimal: the gateway is up and the version it
+        runs.  No provider, key, count or requested path is named, and the
+        route is exempt from bearer auth so a monitor needs no credential.
+        """
+        return JSONResponse({"status": "ok", "version": __version__})
 
     if len(catalogue):
         @app.get("/v1/models")
