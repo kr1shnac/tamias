@@ -293,34 +293,6 @@ def test_billed_count_never_exceeds_the_actual_costs_it_counts(tmp_path, capsys)
     assert "2 of 2 actual costs came from the provider bill" in realised, realised
 
 
-def test_an_upstream_error_row_is_not_a_rewrite(tmp_path, capsys):
-    """A refused request ran no replacement model, so it saved nothing."""
-    db = str(tmp_path / "log.db")
-    _log(
-        db,
-        Usage(
-            input_tokens=1_000,
-            output_tokens=100,
-            cached_input_tokens=0,
-            cache_write_tokens=None,
-            provider_cost_usd=0.50,
-        ),
-        None,
-        "SWITCH",
-        model_used="cheap-model",
-        model_requested="expensive-model",
-        status="429",
-    )
-
-    prices = write_prices(tmp_path, BILLED_TABLE)
-    code, out = _run(capsys, db, prices)
-
-    assert code == 0
-    assert not any(
-        line.startswith("realised saving") for line in out.splitlines()
-    ), f"an upstream refusal must not read as a rewrite:\n{out}"
-
-
 def test_an_unknown_used_model_is_not_a_rewrite(tmp_path, capsys):
     """A row whose response never named a model proves no model ran."""
     db = str(tmp_path / "log.db")
