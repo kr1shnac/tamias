@@ -137,29 +137,32 @@ def upstream(sent: list[dict[str, Any]]) -> FastAPI:
 
 def registry(*entries: ModelInfo) -> Registry:
     """A Registry built through the real parser, so the fixture cannot drift."""
-    return parse_registry(
-        {
-            "models": [
-                {
-                    "id": entry.id,
-                    "provider": entry.provider,
-                    "context_window": entry.context_window,
-                    "tools": entry.tools,
-                    "reasoning": entry.reasoning,
-                    "efforts": list(entry.efforts),
-                }
-                for entry in entries
-            ]
+    models: list[dict[str, Any]] = []
+    for entry in entries:
+        raw: dict[str, Any] = {
+            "id": entry.id,
+            "provider": entry.provider,
+            "context_window": entry.context_window,
+            "tools": entry.tools,
+            "reasoning": entry.reasoning,
+            "efforts": list(entry.efforts),
         }
+        if entry.quality is not None:
+            raw["quality"] = entry.quality
+        models.append(raw)
+    return parse_registry({"models": models})
+
+
+def cheap_with_tools(*, quality: float | None = None) -> ModelInfo:
+    return ModelInfo(
+        id=CHEAP, provider="test", context_window=8192, tools=True, quality=quality
     )
 
 
-def cheap_with_tools() -> ModelInfo:
-    return ModelInfo(id=CHEAP, provider="test", context_window=8192, tools=True)
-
-
-def strong_with_tools() -> ModelInfo:
-    return ModelInfo(id=STRONG, provider="test", context_window=8192, tools=True)
+def strong_with_tools(*, quality: float | None = None) -> ModelInfo:
+    return ModelInfo(
+        id=STRONG, provider="test", context_window=8192, tools=True, quality=quality
+    )
 
 
 def config(**extra: Any) -> RouterConfig:
@@ -408,6 +411,134 @@ async def test_an_unrecognised_pin_value_is_ignored(
     await post(app, body_of(STRONG), **{proxy.PIN_HEADER: "maybe"})
 
     assert [body["model"] for body in sent] == [CHEAP], "a stray value must not pin"
+
+
+# ----------------------------------------------------------- the quality floor ---
+
+
+async def test_failover_does_not_go_below_the_requested_quality_floor(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A weaker model is not a failover; the caller gets the real refusal."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 429
+    assert [body["model"] for body in sent] == [STRONG]
+
+
+async def test_allow_below_floor_restores_the_weaker_failover(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """The old fallback survives, but only behind an explicit opt-in."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        router_config=RouterConfig(
+            cheap_model=CHEAP, min_gap=0, allow_below_floor=True
+        ),
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG, CHEAP]
+
+
+async def test_a_model_with_no_known_quality_gets_no_failover(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """No floor can be held for a model the registry does not know."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(quality=40.0)),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 429
+    assert [body["model"] for body in sent] == [STRONG]
+
+
+async def test_allow_below_floor_also_covers_an_unknown_quality_model(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        router_config=RouterConfig(
+            cheap_model=CHEAP, min_gap=0, allow_below_floor=True
+        ),
+        capabilities=registry(cheap_with_tools(quality=40.0)),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG, CHEAP]
+
+
+async def test_a_limited_model_stays_put_rather_than_degrading(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A cooldown is advisory when the only alternative is below the floor."""
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+        limits=ledger,
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG]
+    assert "limited and no alternative" in store.last["decision"].reason
+
+
+async def test_allow_below_floor_restores_the_pre_flight_substitution(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        router_config=RouterConfig(
+            cheap_model=CHEAP, min_gap=0, allow_below_floor=True
+        ),
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+        limits=ledger,
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [CHEAP]
+    assert store.last["decision"].action == "SWITCH"
 
 
 # ------------------------------------------------------- applied_target (pure) ---

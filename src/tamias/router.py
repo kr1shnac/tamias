@@ -139,6 +139,13 @@ class RouterConfig:
     big_output_chars: int | None = None
     effort_policy: bool = False
     cheap_pool: tuple[str, ...] = ()
+    allow_below_floor: bool = False
+    """Opt in to a weaker replacement when nothing at the requested quality exists.
+
+    Off by default: a failover or a pre-flight substitution may not silently
+    degrade a step.  The old "a weaker answer beats a failed turn" fallback is
+    still available, but only when the operator asks for it.
+    """
 
     def __post_init__(self) -> None:
         if self.profile not in ("generic", "legacy"):
@@ -401,25 +408,33 @@ def _limited_target(
     ranked: Collection[str],
     qualities: dict[str, float] | None,
     requested: str,
+    *,
+    allow_below_floor: bool = False,
 ) -> str:
     """The best replacement for a model the provider has locked out.
 
-    Quality is held where it can be: the replacement must be at least as capable
-    as the model the caller asked for.  Only when no such model passed the gates
-    is the strongest available fallback used, because a slightly weaker answer
-    beats a guaranteed failure.
+    Quality is held: the replacement must be at least as capable as the model
+    the caller asked for.  When no such model passed the gates, there is no
+    substitute -- the request is forwarded to the requested model anyway and
+    the cooldown stays advisory.  ``allow_below_floor`` restores the old
+    "strongest available" fallback for operators who prefer a weaker answer
+    to a failed turn.
+
+    A requested model with no known quality has no floor to hold, so it gets
+    no substitution unless the same flag is set.
     """
     if not ranked:
         return ""
-    floor = (qualities or {}).get(requested)
     options = [model for model in ranked if model != requested]
     if not options:
         return ""
-    if floor is not None and qualities:
-        at_least = [model for model in options if qualities.get(model, 0.0) >= floor]
-        if at_least:
-            return at_least[0]
-    return options[0]
+    floor = (qualities or {}).get(requested)
+    if floor is None:
+        return options[0] if allow_below_floor else ""
+    at_least = [model for model in options if (qualities or {}).get(model, 0.0) >= floor]
+    if at_least:
+        return at_least[0]
+    return options[0] if allow_below_floor else ""
 
 
 def decide(
@@ -480,7 +495,12 @@ def decide(
     # mattering.  This is checked before every other rule so a limited model is
     # never kept just because the last turn looked hard.
     if isinstance(requested_model, str) and requested_model in limited:
-        target = _limited_target(ranked or (), qualities, requested_model)
+        target = _limited_target(
+            ranked or (),
+            qualities,
+            requested_model,
+            allow_below_floor=config.allow_below_floor,
+        )
         if target:
             decision = _switch(
                 target,

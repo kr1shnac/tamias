@@ -3143,6 +3143,7 @@ def _serve_router_config(args: argparse.Namespace) -> RouterConfig:
         cheap_pool=cheap if len(cheap) > 1 else (),
         strong_model=args.strong_model or config.strong_model,
         min_gap=args.min_gap if args.min_gap is not None else config.min_gap,
+        allow_below_floor=bool(getattr(args, "allow_below_floor", False)),
     )
 
 
@@ -3364,6 +3365,8 @@ def run(args: argparse.Namespace) -> int:
         serve_command.extend(("--router-mode", run_router_mode))
     if getattr(args, "min_gap", None) is not None:
         serve_command.extend(("--min-gap", str(args.min_gap)))
+    if getattr(args, "allow_below_floor", False):
+        serve_command.append("--allow-below-floor")
     if args.router_config:
         serve_command.extend(("--router-config", args.router_config))
     if args.effort_mode:
@@ -3570,6 +3573,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="requests that must pass after the last switch before switching again",
     )
     serve_parser.add_argument(
+        "--allow-below-floor",
+        action="store_true",
+        help="allow a failover or substitution below the requested model's quality "
+        "floor when nothing at or above it is available (default: off; the "
+        "request then stays on the requested model or returns its upstream error)",
+    )
+    serve_parser.add_argument(
         "--misroute-penalty",
         action="store_true",
         help="when a session has been downgraded and the *next* turn fails a tool, "
@@ -3693,6 +3703,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="requests that must pass after the last switch before switching again",
+    )
+    run_parser.add_argument(
+        "--allow-below-floor",
+        action="store_true",
+        help="allow a failover or substitution below the requested model's quality "
+        "floor when nothing at or above it is available",
     )
     run_parser.add_argument("--db", help="new sqlite request log path")
     run_parser.add_argument(

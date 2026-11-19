@@ -431,29 +431,35 @@ def _next_retry_target(
     refused: str,
     *,
     require_priced: bool,
+    allow_below_floor: bool = False,
 ) -> str:
     """The next gated model after ``refused`` was turned away, or ``""``.
 
-    Quality is held where it can be.  The retry prefers a model at least as
-    capable as the one that refused; only when no such model is left does it
-    fall back to the strongest survivor.  A cheaper answer beats a failed turn,
-    but a silent downgrade on a hard step is not the default.
+    Quality is held.  The retry only considers a model at least as capable as
+    the one that refused; when none is left there is no substitute, and the
+    caller returns the upstream error unchanged.  ``allow_below_floor``
+    restores the old strongest-survivor fallback.  A requested model with no
+    known quality gets no substitution unless that flag is set.
 
     Shared by every route that can fail over, so a refusal on one wire selects
     the same successor as a refusal on another.
     """
     info = capabilities.get(refused)
-    floor = candidates.quality_of(info) if info is not None else 0.0
-    best = pool.best(
-        exclude={refused},
-        min_quality=floor,
-        require_priced=require_priced,
-    )
-    if best is None:
-        remaining = [c for c in pool.candidates if c.model != refused]
-        if require_priced:
-            remaining = [c for c in remaining if c.priced]
-        best = max(remaining, key=lambda c: c.quality) if remaining else None
+    floor = candidates.quality_of(info) if info is not None else None
+    if floor is not None:
+        best = pool.best(
+            exclude={refused},
+            min_quality=floor,
+            require_priced=require_priced,
+        )
+        if best is not None:
+            return best.model
+    if not allow_below_floor:
+        return ""
+    remaining = [c for c in pool.candidates if c.model != refused]
+    if require_priced:
+        remaining = [c for c in remaining if c.priced]
+    best = max(remaining, key=lambda c: c.quality) if remaining else None
     return best.model if best is not None else ""
 
 
@@ -1861,6 +1867,7 @@ def create_app(
             capabilities,
             refused,
             require_priced=router_mode == "active",
+            allow_below_floor=routing.allow_below_floor,
         )
 
     def provider_of(model: str) -> str:

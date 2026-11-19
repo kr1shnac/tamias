@@ -96,9 +96,19 @@ def registry() -> Registry:
     return Registry(
         {
             MODEL_A: ModelInfo(
-                id=MODEL_A, provider="openrouter", context_window=1_000_000, tools=True
+                id=MODEL_A,
+                provider="openrouter",
+                context_window=1_000_000,
+                tools=True,
+                quality=60.0,
             ),
-            MODEL_B: ModelInfo(id=MODEL_B, provider="nvidia", context_window=128_000, tools=True),
+            MODEL_B: ModelInfo(
+                id=MODEL_B,
+                provider="nvidia",
+                context_window=128_000,
+                tools=True,
+                quality=60.0,
+            ),
         }
     )
 
@@ -620,7 +630,11 @@ BETTER = "better/model"
 
 
 def quality_app(
-    recorder: Recorder, store: FakeStore, qualities: dict[str, tuple[str, float, float]]
+    recorder: Recorder,
+    store: FakeStore,
+    qualities: dict[str, tuple[str, float, float]],
+    *,
+    allow_below_floor: bool = False,
 ) -> Any:
     """An app whose models are only distinguished by provider, quality and price."""
     registry_ = Registry(
@@ -647,6 +661,7 @@ def quality_app(
         store,
         prices,
         "shadow",
+        config=RouterConfig(allow_below_floor=allow_below_floor),
         registry=registry_,
         providers=catalogue(),
         limits=LimitLedger(":memory:"),
@@ -686,11 +701,11 @@ async def test_a_retry_prefers_the_cheapest_model_at_least_as_capable_as_the_ref
     assert store.last["model_used"] == MID
 
 
-async def test_a_retry_with_no_equal_model_takes_the_strongest_survivor():
-    """When every survivor is weaker, the strongest one answers.
+async def test_a_retry_with_no_equal_model_returns_the_refusal():
+    """When every survivor is weaker, there is no failover.
 
-    A weaker answer beats a failed turn, so the retry still happens -- but it
-    is the best model left, not the cheapest.
+    A silent downgrade on a hard step is worse than the provider's own error,
+    so the caller sees the refusal unchanged.
     """
     recorder = Recorder(fail={"openrouter.ai": 429})
     store = FakeStore()
@@ -702,6 +717,27 @@ async def test_a_retry_with_no_equal_model_takes_the_strongest_survivor():
             WEAK: ("nvidia", 40.0, 0.0),
             MID: ("nvidia", 80.0, 0.5),
         },
+    )
+
+    response = await post(app, STRONG)
+
+    assert response.status_code == 429
+    assert [request.url.host for request in recorder.requests] == ["openrouter.ai"]
+
+
+async def test_allow_below_floor_takes_the_strongest_weaker_survivor():
+    """The old "weaker answer beats a failed turn" fallback is opt-in."""
+    recorder = Recorder(fail={"openrouter.ai": 429})
+    store = FakeStore()
+    app = quality_app(
+        recorder,
+        store,
+        {
+            STRONG: ("openrouter", 85.0, 10.0),
+            WEAK: ("nvidia", 40.0, 0.0),
+            MID: ("nvidia", 80.0, 0.5),
+        },
+        allow_below_floor=True,
     )
 
     response = await post(app, STRONG)

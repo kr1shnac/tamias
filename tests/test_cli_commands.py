@@ -294,6 +294,27 @@ def test_run_rejects_disagreeing_router_mode_and_mode(
     assert "disagree" in capsys.readouterr().err
 
 
+def test_allow_below_floor_is_off_by_default_and_forwarded_when_given(
+    monkeypatch, tmp_path: Path
+) -> None:
+    parser = cli.build_parser()
+    assert parser.parse_args(["serve"]).allow_below_floor is False
+    assert (
+        parser.parse_args(["serve", "--allow-below-floor"]).allow_below_floor is True
+    )
+
+    _write_prices(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    command = _capture_serve_command(monkeypatch)
+
+    assert cli.main(["run", "--", "fake-child"]) == 1
+    assert "--allow-below-floor" not in command
+
+    command = _capture_serve_command(monkeypatch)
+    assert cli.main(["run", "--allow-below-floor", "--", "fake-child"]) == 1
+    assert "--allow-below-floor" in command
+
+
 def test_run_does_not_pass_min_gap_when_unset(monkeypatch, tmp_path: Path) -> None:
     _write_prices(tmp_path)
     monkeypatch.chdir(tmp_path)

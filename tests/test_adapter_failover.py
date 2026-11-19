@@ -22,6 +22,7 @@ from tamias.limits import LimitLedger
 from tamias.pricing import ModelPrice, PriceSheet
 from tamias.providers import Credential, Provider, ProviderCatalogue
 from tamias.registry import ModelInfo, Registry
+from tamias.router import RouterConfig
 from tamias.types import CostBreakdown, Decision, Usage
 
 UPSTREAM_URL = "http://single-upstream.invalid"
@@ -88,13 +89,23 @@ def catalogue() -> ProviderCatalogue:
     )
 
 
-def registry() -> Registry:
+def registry(*, quality_a: float = 60.0, quality_b: float = 60.0) -> Registry:
     return Registry(
         {
             MODEL_A: ModelInfo(
-                id=MODEL_A, provider="openrouter", context_window=1_000_000, tools=True
+                id=MODEL_A,
+                provider="openrouter",
+                context_window=1_000_000,
+                tools=True,
+                quality=quality_a,
             ),
-            MODEL_B: ModelInfo(id=MODEL_B, provider="nvidia", context_window=128_000, tools=True),
+            MODEL_B: ModelInfo(
+                id=MODEL_B,
+                provider="nvidia",
+                context_window=128_000,
+                tools=True,
+                quality=quality_b,
+            ),
         }
     )
 
@@ -219,13 +230,16 @@ def build(
     store: FakeStore,
     *,
     limits: LimitLedger | None = None,
+    capabilities: Registry | None = None,
+    allow_below_floor: bool = False,
 ) -> Any:
     return proxy.create_app(
         UPSTREAM_URL,
         store,
         sheet(),
         "shadow",
-        registry=registry(),
+        config=RouterConfig(allow_below_floor=allow_below_floor),
+        registry=capabilities if capabilities is not None else registry(),
         providers=catalogue(),
         limits=limits if limits is not None else LimitLedger(":memory:"),
         transport=httpx.MockTransport(recorder),
@@ -369,6 +383,38 @@ async def test_a_messages_404_is_learned_as_unavailable_not_as_a_rate_limit():
     assert limit.status == 404
     assert "not offered" in limit.reason
     assert limit.remaining() > 3600, "a 404 is remembered for hours, not the 60s first strike"
+
+
+async def test_a_messages_failover_does_not_go_below_the_quality_floor():
+    recorder = Recorder(fail={"openrouter.ai": 429})
+    store = FakeStore()
+    app = build(
+        recorder, store, capabilities=registry(quality_a=80.0, quality_b=40.0)
+    )
+
+    response = await post(app, "/v1/messages", message_body(MODEL_A))
+
+    assert response.status_code == 429
+    assert [request.url.host for request in recorder.requests] == ["openrouter.ai"]
+
+
+async def test_allow_below_floor_restores_the_messages_fallback():
+    recorder = Recorder(fail={"openrouter.ai": 429})
+    store = FakeStore()
+    app = build(
+        recorder,
+        store,
+        capabilities=registry(quality_a=80.0, quality_b=40.0),
+        allow_below_floor=True,
+    )
+
+    response = await post(app, "/v1/messages", message_body(MODEL_A))
+
+    assert response.status_code == 200
+    assert [request.url.host for request in recorder.requests] == [
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+    ]
 
 
 async def test_a_messages_404_does_not_cool_the_chat_wire():
