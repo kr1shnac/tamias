@@ -789,11 +789,12 @@ def register_routes(
         model_requested = _model_name(body.get("model"))
         # The decision comes before the gate so the gate can price and cap the
         # model that will actually run.
+        pinned = router.pin_requested(dict(request.headers.items()))
         decision = plan(
             session_id,
             body,
             model_requested,
-            pinned=router.pin_requested(dict(request.headers.items())),
+            pinned=pinned,
         )
         routed_model = router.applied_target(
             decision,
@@ -867,7 +868,11 @@ def register_routes(
             # A 429 or a 404 says nothing was generated, so the same turn can be
             # retried on a model that passed all three gates.  The refusal is
             # remembered first: that is what keeps the next request away too.
-            if retry_target is not None and limits_mod.retryable(upstream.status_code):
+            if (
+                not pinned
+                and retry_target is not None
+                and limits_mod.retryable(upstream.status_code)
+            ):
                 fallback = retry_target(body, running_model, wire="messages")
                 if fallback:
                     decision, applied = router.availability_switch(
@@ -965,7 +970,11 @@ def register_routes(
         # truncated stream.
         if remember_limit is not None:
             remember_limit(running_model, upstream, wire="messages")
-        if retry_target is not None and limits_mod.retryable(upstream.status_code):
+        if (
+            not pinned
+            and retry_target is not None
+            and limits_mod.retryable(upstream.status_code)
+        ):
             fallback = retry_target(body, running_model, wire="messages")
             if fallback:
                 decision, applied = router.availability_switch(
@@ -1036,7 +1045,7 @@ def register_routes(
                     remember_transport_failure(running_model, wire="messages")
                 fallback = (
                     retry_target(body, running_model, wire="messages")
-                    if retry_target is not None
+                    if retry_target is not None and not pinned
                     else ""
                 )
                 if fallback:

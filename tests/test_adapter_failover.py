@@ -302,6 +302,26 @@ async def test_the_anthropic_client_key_is_not_forwarded_to_a_provider():
     assert "x-api-key" not in forwarded.headers
 
 
+async def test_a_pinned_messages_request_returns_the_refusal_instead_of_failing_over():
+    """x-tamias-pin is hard on the Messages wire as well as chat."""
+    recorder = Recorder(fail={"openrouter.ai": 429})
+    ledger = LimitLedger(":memory:")
+    store = FakeStore()
+    app = build(recorder, store, limits=ledger)
+
+    response = await post(
+        app,
+        "/v1/messages",
+        message_body(MODEL_A),
+        headers={"x-tamias-pin": "1"},
+    )
+
+    assert response.status_code == 429
+    assert [request.url.host for request in recorder.requests] == ["openrouter.ai"]
+    assert store.last["status"] == "429"
+    assert ledger.is_limited("openrouter", MODEL_A, wire="messages")
+
+
 async def test_a_messages_stream_is_retried_before_the_first_byte():
     recorder = Recorder(fail={"openrouter.ai": 429})
     store = FakeStore()

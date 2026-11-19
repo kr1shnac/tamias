@@ -23,6 +23,7 @@ from mock_upstream import StreamingASGITransport
 
 from tamias import proxy
 from tamias.keys import KeyStore
+from tamias.limits import LimitLedger
 from tamias.pricing import ModelPrice, PriceSheet
 from tamias.registry import ModelInfo, Registry, parse_registry
 from tamias.router import RouterConfig, applied_target
@@ -324,6 +325,79 @@ async def test_the_pin_header_is_not_forwarded_upstream(
     await post(app, body_of(STRONG), **{proxy.PIN_HEADER: "yes"})
 
     assert proxy.PIN_HEADER not in seen
+
+
+async def test_a_pinned_request_returns_the_refusal_instead_of_failing_over(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """The caller pinned the model; a 429 on it is the answer, not a hint.
+
+    Failover would silently replace the step the caller said only that model
+    could do.  The refusal is returned unchanged and still remembered.
+    """
+    ledger = LimitLedger(":memory:")
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(), strong_with_tools()),
+        limits=ledger,
+    )
+
+    response = await post(app, planning_body_of(STRONG), **{proxy.PIN_HEADER: "1"})
+
+    assert response.status_code == 429
+    assert response.json()["error"]["message"] == "rate limited"
+    assert [body["model"] for body in sent] == [STRONG]
+    assert store.last["status"] == "429"
+    # No provider catalogue in this fixture, so the legacy single upstream is
+    # keyed by the empty provider name -- the same key the request used.
+    assert ledger.is_limited("", STRONG, wire="chat")
+
+
+async def test_a_pinned_stream_is_not_failed_over_before_its_first_byte(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A pin is hard on the streaming path too, where the retry is cheaper."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(), strong_with_tools()),
+    )
+    raw = json.dumps(
+        {
+            "model": STRONG,
+            "stream": True,
+            "messages": [{"role": "user", "content": "plan the work"}],
+        }
+    ).encode()
+
+    response = await post(app, raw, **{proxy.PIN_HEADER: "1"})
+
+    assert response.status_code == 429
+    assert [body["model"] for body in sent] == [STRONG]
+
+
+async def test_a_pinned_request_runs_even_when_the_ledger_says_cooling(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """The pin also outranks rule 0: the caller's choice is not the router's."""
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(), strong_with_tools()),
+        limits=ledger,
+    )
+
+    response = await post(app, body_of(STRONG), **{proxy.PIN_HEADER: "1"})
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG]
+    assert store.last["decision"].reason == "pinned by client: kept gpt-strong"
 
 
 async def test_an_unrecognised_pin_value_is_ignored(

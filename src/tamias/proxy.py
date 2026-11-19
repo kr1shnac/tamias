@@ -1937,11 +1937,12 @@ def create_app(
         # decision comes before the budget gate so the gate can price and cap
         # the model that will actually run; planning has no lasting side effect
         # for a request the gate then refuses.
+        pinned = pin_requested(dict(request.headers.items()))
         decision = plan(
             session_id,
             body,
             model_requested,
-            pinned=pin_requested(dict(request.headers.items())),
+            pinned=pinned,
             **route_context(body, model_requested),
         )
         routed_model = router.applied_target(
@@ -2028,7 +2029,10 @@ def create_app(
             # counts too: it says this provider does not serve the model, which
             # is exactly the kind of refusal another candidate can absorb.
             remember_limit(running_model, upstream)
-            if limits_mod.retryable(upstream.status_code):
+            # A pin is a statement about the step: the caller keeps the model
+            # even when the provider refuses it, so the refusal is returned
+            # unchanged instead of being papered over with another model.
+            if not pinned and limits_mod.retryable(upstream.status_code):
                 fallback = retry_target(body, running_model)
                 if fallback:
                     decision, applied = router.availability_switch(
@@ -2137,7 +2141,7 @@ def create_app(
         # retried on another gated model without the client seeing a truncated
         # stream.
         remember_limit(running_model, upstream)
-        if limits_mod.retryable(upstream.status_code):
+        if not pinned and limits_mod.retryable(upstream.status_code):
             fallback = retry_target(body, running_model)
             if fallback:
                 decision, applied = router.availability_switch(
@@ -2215,7 +2219,7 @@ def create_app(
                 timeout_failure = exc
                 await upstream.aclose()
                 remember_transport_failure(running_model)
-                fallback = retry_target(body, running_model)
+                fallback = "" if pinned else retry_target(body, running_model)
                 if fallback:
                     decision, applied = router.availability_switch(
                         decision,
