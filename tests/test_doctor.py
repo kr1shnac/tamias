@@ -413,3 +413,57 @@ def test_doctor_accepts_provider_and_registry_paths() -> None:
     assert explicit.providers == "p.toml"
     assert explicit.registry == "m.toml"
 
+
+def test_doctor_defaults_to_the_home_log_and_sheet_when_present(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """A developer who already served from ~/.tamias must not be told there is nothing."""
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    home = tmp_path / "home"
+    (home / ".tamias").mkdir(parents=True)
+    home_sheet = home / ".tamias" / "prices.toml"
+    _prices(home_sheet, date.today().isoformat())
+    home_db = home / ".tamias" / "requests.db"
+    home_db.write_bytes(b"")
+    monkeypatch.chdir(tmp_path)
+
+    code = cli.main(["doctor", "--port", "0"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"OK Price sheet: {home_sheet}" in out
+    assert f"OK DB size: {home_db}" in out
+    assert "no local sheet" not in out
+
+
+def test_doctor_explicit_paths_win_over_the_home_files(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    home = tmp_path / "home"
+    (home / ".tamias").mkdir(parents=True)
+    _prices(home / ".tamias" / "prices.toml", date.today().isoformat())
+    (home / ".tamias" / "requests.db").write_bytes(b"")
+
+    local_sheet = tmp_path / "mine.toml"
+    _prices(local_sheet, date.today().isoformat())
+    local_db = tmp_path / "mine.db"
+    local_db.write_bytes(b"")
+
+    code = cli.main(
+        [
+            "doctor",
+            "--port",
+            "0",
+            "--prices",
+            str(local_sheet),
+            "--db",
+            str(local_db),
+        ]
+    )
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert f"OK Price sheet: {local_sheet}" in out
+    assert f"OK DB size: {local_db}" in out
+

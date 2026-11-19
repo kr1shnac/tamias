@@ -2959,6 +2959,28 @@ def prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def _doctor_db_path(args: argparse.Namespace) -> Path:
+    """The DB doctor should inspect: the flag, else ~/.tamias when it exists."""
+    if _flag_given(args, "--db"):
+        return Path(args.db)
+    home = Path.home() / ".tamias" / "requests.db"
+    return home if home.exists() else Path(args.db)
+
+
+def _doctor_price_sheet(args: argparse.Namespace) -> tuple[Path, bool]:
+    """The sheet doctor should inspect, and whether one was actually chosen.
+
+    ``explicit`` means "a local sheet was named or found", so a broken file is
+    a warning rather than the fresh-install "will use the bundled snapshot".
+    """
+    if _flag_given(args, "--prices"):
+        return Path(args.prices), True
+    home = Path.home() / ".tamias" / DEFAULT_PRICES_NAME
+    if home.is_file():
+        return home, True
+    return Path(args.prices), False
+
+
 def doctor(
     *,
     prices: Path,
@@ -4057,9 +4079,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor_parser = sub.add_parser("doctor", help="check local tamias readiness")
     doctor_parser.add_argument(
-        "--prices", default="prices.toml", help="path to the TOML price sheet"
+        "--prices",
+        default="prices.toml",
+        help="path to the TOML price sheet (default: ~/.tamias/prices.toml when present)",
     )
-    doctor_parser.add_argument("--db", default="requests.db", help="path to the sqlite request log")
+    doctor_parser.add_argument(
+        "--db",
+        default="requests.db",
+        help="path to the sqlite request log (default: ~/.tamias/requests.db when present)",
+    )
     doctor_parser.add_argument("--port", type=int, default=8000, help="port to check")
     doctor_parser.add_argument("--upstream", default=DEFAULT_URL, help="upstream URL for --online")
     doctor_parser.add_argument(
@@ -4760,13 +4788,14 @@ def main(argv: list[str] | None = None) -> int:
         print(agent_config(args.agent, args.port, args.project, tuple(args.model or ())))
         return 0
     if args.command == "doctor":
+        prices_path, prices_explicit = _doctor_price_sheet(args)
         return doctor(
-            prices=Path(args.prices),
-            db=Path(args.db),
+            prices=prices_path,
+            db=_doctor_db_path(args),
             port=args.port,
             online=args.online,
             upstream=args.upstream,
-            explicit=_flag_given(args, "--prices"),
+            explicit=prices_explicit,
             providers=Path(args.providers) if args.providers else None,
             registry=Path(args.registry) if args.registry else None,
         )
