@@ -2552,7 +2552,7 @@ def render_service_unit(
     registry: str | None,
     cheap_model: str,
     port: int,
-    min_gap: int,
+    min_gap: int | None,
     provider: str,
     router_mode: str,
     providers: str | None = None,
@@ -2578,10 +2578,13 @@ def render_service_unit(
             str(port),
             "--router-mode",
             router_mode,
-            "--min-gap",
-            str(min_gap),
         ]
     )
+    if min_gap is not None:
+        # Omitted means "serve's own default", so the unit must not pin a value
+        # the operator did not choose.  Passing 0 here made every installed
+        # service switch on its first easy turn while a plain `serve` waited 3.
+        argv.extend(["--min-gap", str(min_gap)])
     if registry:
         argv.extend(["--registry", registry])
     if cheap_model:
@@ -3982,8 +3985,8 @@ def build_parser() -> argparse.ArgumentParser:
     service_install_parser.add_argument(
         "--min-gap",
         type=int,
-        default=0,
-        help="requests between switches (default 0, so the first easy turn routes)",
+        default=None,
+        help="requests between switches (omit to use serve's default of 3)",
     )
     service_install_parser.add_argument(
         "--provider", default="opencode", help="upstream preset (default: opencode)"
