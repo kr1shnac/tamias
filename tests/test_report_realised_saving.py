@@ -29,6 +29,8 @@ def _log(
     action: str,
     model_used: str = "gpt-4o",
     model_requested: str = "gpt-4o",
+    *,
+    status: str = "200",
 ) -> None:
     store = Store(db)
     store.log_request(
@@ -39,7 +41,7 @@ def _log(
         usage=usage,
         cost=CostBreakdown(usd=cost, formula="test", price_sheet_date=SHEET_DATE),
         latency_ms=120,
-        status="200",
+        status=status,
         decision=Decision(action=action, target_model=None, reason="test"),
     )
     store.close()
@@ -243,6 +245,106 @@ def test_realised_saving_uses_the_provider_bill_for_the_used_model(tmp_path, cap
     assert "-$0.488000" in realised, realised
     assert "over 1 rows" in realised, realised
     assert "1 of 1 actual costs came from the provider bill" in realised, realised
+
+
+def test_billed_count_never_exceeds_the_actual_costs_it_counts(tmp_path, capsys):
+    """A billed row with an unpriced requested model still has an actual cost.
+
+    The denominator is every rewritten row whose used cost is known, so the
+    provider-bill count can never read "2 of 1".
+    """
+    db = str(tmp_path / "log.db")
+    _log(
+        db,
+        Usage(
+            input_tokens=1_000,
+            output_tokens=100,
+            cached_input_tokens=0,
+            cache_write_tokens=None,
+            provider_cost_usd=0.50,
+        ),
+        None,
+        "SWITCH",
+        model_used="cheap-model",
+        model_requested="expensive-model",
+    )
+    _log(
+        db,
+        Usage(
+            input_tokens=1_000,
+            output_tokens=100,
+            cached_input_tokens=0,
+            cache_write_tokens=None,
+            provider_cost_usd=0.25,
+        ),
+        None,
+        "SWITCH",
+        model_used="cheap-model",
+        model_requested="requested-model-not-in-the-sheet",
+    )
+
+    prices = write_prices(tmp_path, BILLED_TABLE)
+    code, out = _run(capsys, db, prices)
+
+    assert code == 0
+    realised = next(
+        line for line in out.splitlines() if line.startswith("realised saving")
+    )
+    assert "2 of 2 actual costs came from the provider bill" in realised, realised
+
+
+def test_an_upstream_error_row_is_not_a_rewrite(tmp_path, capsys):
+    """A refused request ran no replacement model, so it saved nothing."""
+    db = str(tmp_path / "log.db")
+    _log(
+        db,
+        Usage(
+            input_tokens=1_000,
+            output_tokens=100,
+            cached_input_tokens=0,
+            cache_write_tokens=None,
+            provider_cost_usd=0.50,
+        ),
+        None,
+        "SWITCH",
+        model_used="cheap-model",
+        model_requested="expensive-model",
+        status="429",
+    )
+
+    prices = write_prices(tmp_path, BILLED_TABLE)
+    code, out = _run(capsys, db, prices)
+
+    assert code == 0
+    assert not any(
+        line.startswith("realised saving") for line in out.splitlines()
+    ), f"an upstream refusal must not read as a rewrite:\n{out}"
+
+
+def test_an_unknown_used_model_is_not_a_rewrite(tmp_path, capsys):
+    """A row whose response never named a model proves no model ran."""
+    db = str(tmp_path / "log.db")
+    _log(
+        db,
+        Usage(
+            input_tokens=1_000,
+            output_tokens=100,
+            cached_input_tokens=0,
+            cache_write_tokens=None,
+        ),
+        None,
+        "SWITCH",
+        model_used="unknown",
+        model_requested="expensive-model",
+    )
+
+    prices = write_prices(tmp_path, BILLED_TABLE)
+    code, out = _run(capsys, db, prices)
+
+    assert code == 0
+    assert not any(
+        line.startswith("realised saving") for line in out.splitlines()
+    ), f"an unknown used model must not read as a rewrite:\n{out}"
 
 
 def test_shadow_no_rewritten(tmp_path, capsys):

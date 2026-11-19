@@ -359,6 +359,12 @@ def _http_status(row: dict[str, Any]) -> int | None:
         return None
 
 
+def _failed_upstream(row: dict[str, Any]) -> bool:
+    """Whether the row records an upstream HTTP refusal (no generation ran)."""
+    code = _http_status(row)
+    return code is not None and code >= 400
+
+
 def _usage(row: dict[str, Any]) -> Usage:
     return Usage(
         input_tokens=_count(row, "input_tokens"),
@@ -539,6 +545,7 @@ def report(
     realised_saved = 0.0
     realised_count = 0
     realised_billed = 0
+    realised_actual = 0
     realised_unpriced = 0
     # Switches the proxy actually applied: a SWITCH decision whose row then
     # ran on a different model than the one requested.  ``switched`` counts
@@ -606,7 +613,16 @@ def report(
 
         model_used = _pick(row, MODEL_USED_COLUMNS)
         model_requested = _pick(row, ("model_requested", "model"))
-        if model_used is not None and model_requested is not None and model_used != model_requested:
+        if (
+            model_used is not None
+            and model_requested is not None
+            and model_used != model_requested
+            # An upstream refusal did not run a replacement model: its body may
+            # name a model (or none, leaving "unknown"), but no generation
+            # happened, so it is not a row the proxy rewrote.
+            and not _failed_upstream(row)
+            and model_used != "unknown"
+        ):
             if _would_switch(row):
                 routed += 1
             usage = _usage(row)
@@ -622,6 +638,8 @@ def report(
                 realised_billed += 1
             else:
                 cost_used = compute_cost(model_used, usage, sheet).usd
+            if cost_used is not None:
+                realised_actual += 1
             if cost_requested is not None and cost_used is not None:
                 # Cache-aware and unclamped: a switch that re-ingested more than
                 # it saved shows as a negative "realised saving" (F-1).
@@ -917,8 +935,12 @@ def report(
                 f"({REALISED_LABEL}"
             )
             if realised_billed:
+                # The denominator is every rewritten row whose actual (used)
+                # cost is known, not only the rows where both sides priced:
+                # otherwise a billed row with an unpriced requested model
+                # makes the numerator larger than the denominator.
                 line1 += (
-                    f"; {realised_billed} of {realised_count} actual costs "
+                    f"; {realised_billed} of {realised_actual} actual costs "
                     "came from the provider bill"
                 )
             if realised_unpriced:
