@@ -169,6 +169,27 @@ VALUES ('nvidia', 'old/model', 1800000060.0, 404, 'not offered', 1, 1800000000.0
     assert not ledger.is_limited("nvidia", "old/model", now=NOW + 1, wire="messages")
 
 
+def test_a_missing_wire_is_remembered_per_provider_and_expires():
+    ledger = LimitLedger(":memory:")
+    ledger.remember_wire_unsupported("nvidia", "messages", now=NOW)
+
+    assert ledger.wire_unsupported("nvidia", "messages", now=NOW + 1)
+    assert not ledger.wire_unsupported("nvidia", "chat", now=NOW + 1)
+    assert not ledger.wire_unsupported("openrouter", "messages", now=NOW + 1)
+    assert not ledger.wire_unsupported(
+        "nvidia", "messages", now=NOW + UNAVAILABLE_SECONDS + 1
+    )
+
+
+def test_clearing_a_provider_also_forgets_its_missing_wires():
+    ledger = LimitLedger(":memory:")
+    ledger.remember_wire_unsupported("nvidia", "messages", now=NOW)
+
+    ledger.clear("nvidia")
+
+    assert not ledger.wire_unsupported("nvidia", "messages", now=NOW + 1)
+
+
 def test_the_cooldown_escalates_with_repeated_strikes():
     ledger = LimitLedger(":memory:")
     waits = []

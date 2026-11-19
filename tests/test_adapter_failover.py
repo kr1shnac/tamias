@@ -437,6 +437,58 @@ async def test_a_messages_404_does_not_cool_the_chat_wire():
     ]
 
 
+async def test_a_messages_404_is_remembered_as_a_missing_wire():
+    """The next Messages request is refused before it reaches the provider."""
+    recorder = Recorder(
+        fail={"openrouter.ai": 404}, fail_on_path="/v1/messages"
+    )
+    ledger = LimitLedger(":memory:")
+    store = FakeStore()
+    app = build(recorder, store, limits=ledger)
+
+    first = await post(app, "/v1/messages", message_body(MODEL_A))
+
+    assert first.status_code == 200, "the first request may still fail over"
+    assert ledger.wire_unsupported("openrouter", "messages")
+
+    before = len(recorder.requests)
+    second = await post(app, "/v1/messages", message_body(MODEL_A))
+
+    assert second.status_code == 404
+    assert len(recorder.requests) == before, "a missing wire must not be probed again"
+    message = second.json()["error"]["message"]
+    assert "openrouter" in message
+    assert "Messages" in message
+    assert "/v1/chat/completions" in message
+    assert store.last["status"] == "404"
+    assert store.last["model_used"] == MODEL_A
+
+
+async def test_a_responses_404_is_remembered_as_a_missing_wire():
+    recorder = Recorder(
+        fail={"openrouter.ai": 404}, fail_on_path="/v1/responses"
+    )
+    ledger = LimitLedger(":memory:")
+    store = FakeStore()
+    app = build(recorder, store, limits=ledger)
+
+    first = await post(app, "/v1/responses", {"model": MODEL_A, "input": "hi"})
+
+    assert first.status_code == 404
+    assert ledger.wire_unsupported("openrouter", "responses")
+
+    before = len(recorder.requests)
+    second = await post(app, "/v1/responses", {"model": MODEL_A, "input": "hi"})
+
+    assert second.status_code == 404
+    assert len(recorder.requests) == before
+    message = second.json()["error"]["message"]
+    assert "openrouter" in message
+    assert "Responses" in message
+    assert "/v1/chat/completions" in message
+    assert store.last["status"] == "404"
+
+
 async def test_a_messages_model_no_provider_serves_is_refused_not_relayed():
     recorder = Recorder()
     app = build(recorder, FakeStore())

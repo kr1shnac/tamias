@@ -1875,6 +1875,13 @@ def create_app(
             return ""
         return catalogue.provider_name_for(model)
 
+    def unsupported_wire(model: str, wire: str) -> str | None:
+        """The provider known not to serve ``wire`` for ``model``, if any."""
+        provider = provider_of(model)
+        if provider and limit_ledger.wire_unsupported(provider, wire):
+            return provider
+        return None
+
     def remember_limit(
         model: str, response: httpx.Response, *, wire: str = "chat"
     ) -> None:
@@ -1887,6 +1894,11 @@ def create_app(
             # too, and that is the only moment its remaining count is truthful.
             limit_ledger.record_quota(limits_mod.quota_from_headers(provider, response.headers))
             return
+        if response.status_code == 404 and wire != "chat":
+            # A missing adapter endpoint is a fact about the provider, not one
+            # model: every model there will answer the same way.  Remember it
+            # so later requests can be refused before they are forwarded.
+            limit_ledger.remember_wire_unsupported(provider, wire)
         retry_after = limits_mod.parse_retry_after(response.headers.get("retry-after"))
         if retry_after is None:
             retry_after = _numeric_retry_after(response.headers)
@@ -2503,6 +2515,7 @@ def create_app(
     app.state.upstream_headers_for = headers_for
     app.state.remember_limit = remember_limit
     app.state.remember_transport_failure = remember_transport_failure
+    app.state.unsupported_wire = unsupported_wire
     app.state.route_context = route_context
     app.state.retry_target = retry_target
 

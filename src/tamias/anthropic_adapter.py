@@ -385,6 +385,23 @@ def _unknown_provider(model: str, providers: tuple[str, ...]) -> JSONResponse:
     return _bad_request(providers_mod.unknown_model_message(model, providers))
 
 
+def _wire_not_served(provider: str, wire: str, path: str) -> JSONResponse:
+    """A 404 naming the provider and wire, and the wire that will work."""
+    return JSONResponse(
+        {
+            "type": "error",
+            "error": {
+                "type": "not_found_error",
+                "message": (
+                    f"provider {provider!r} does not serve the {wire} wire "
+                    f"({path}); use /v1/chat/completions instead"
+                ),
+            },
+        },
+        status_code=404,
+    )
+
+
 def _promote_route(app: FastAPI, path: str) -> None:
     """Make sure ``path`` is matched before any catch-all route.
 
@@ -806,6 +823,34 @@ def register_routes(
             denied = await authorize(request, body.get("model"), raw, effective=routed_model)
             if denied is not None:
                 return denied
+
+        # A provider that answered 404 here is remembered as not serving this
+        # wire.  Refuse the request before forwarding it, and never substitute
+        # another model: the caller asked for a wire this provider does not
+        # have, and the honest answer names the wire that does.
+        unsupported_wire = getattr(app.state, "unsupported_wire", None)
+        blocked = (
+            unsupported_wire(model_requested, "messages")
+            if unsupported_wire is not None
+            else None
+        )
+        if blocked is not None:
+            started = time.perf_counter()
+            await record(
+                session_id,
+                model_requested,
+                model_requested,
+                Usage(None, None, None, None),
+                started,
+                404,
+                Decision(
+                    action="STAY",
+                    target_model=None,
+                    reason=f"provider {blocked} does not serve the Messages wire",
+                ),
+                getattr(request.state, "project", None),
+            )
+            return _wire_not_served(blocked, "Anthropic Messages", MESSAGES_PATH)
 
         root_for = getattr(app.state, "upstream_root_for", None)
         headers_for = getattr(app.state, "upstream_headers_for", None)

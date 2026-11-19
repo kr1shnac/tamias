@@ -202,6 +202,7 @@ BACKOFF_SECONDS = (60, 300, 900, 3600)
 
 _TABLE = "model_limits"
 _QUOTA_TABLE = "provider_quota"
+_WIRE_TABLE = "unsupported_wires"
 
 
 @dataclass(frozen=True)
@@ -304,6 +305,15 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
     remaining INTEGER,
     resets_at REAL,
     updated REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS {_WIRE_TABLE} (
+    provider TEXT NOT NULL,
+    wire TEXT NOT NULL,
+    until REAL NOT NULL,
+    status INTEGER NOT NULL,
+    updated REAL NOT NULL,
+    PRIMARY KEY (provider, wire)
 );
 """
                 )
@@ -436,6 +446,46 @@ CREATE TABLE {_TABLE} (
 
     # -- writes --------------------------------------------------------------
 
+    def remember_wire_unsupported(
+        self,
+        provider: str,
+        wire: str,
+        *,
+        status: int = 404,
+        now: float | None = None,
+    ) -> None:
+        """Remember that ``provider`` does not serve ``wire`` at all.
+
+        A model-level 404 says one id is unavailable; this says the provider
+        has no such endpoint, which is a fact about every model there.  It is
+        kept for the same long window as a 404 so the gateway does not probe a
+        missing endpoint on every request.
+        """
+        if not provider:
+            return
+        current = time.time() if now is None else now
+        with self._lock:
+            self._conn.execute(
+                f"INSERT OR REPLACE INTO {_WIRE_TABLE} "
+                "(provider, wire, until, status, updated) VALUES (?, ?, ?, ?, ?)",
+                (provider, wire, current + UNAVAILABLE_SECONDS, status, current),
+            )
+            self._conn.commit()
+
+    def wire_unsupported(
+        self, provider: str, wire: str, now: float | None = None
+    ) -> bool:
+        """Whether ``provider`` is known not to serve ``wire`` right now."""
+        if not provider:
+            return False
+        current = time.time() if now is None else now
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT until FROM {_WIRE_TABLE} WHERE provider = ? AND wire = ?",
+                (provider, wire),
+            ).fetchone()
+        return row is not None and float(row["until"]) > current
+
     def record(
         self,
         provider: str,
@@ -528,12 +578,21 @@ CREATE TABLE {_TABLE} (
         if wire is not None:
             clauses.append("wire = ?")
             params.append(wire)
+        wire_clauses = ["provider = ?"]
+        wire_params: list[object] = [provider]
+        if wire is not None:
+            wire_clauses.append("wire = ?")
+            wire_params.append(wire)
         with self._lock:
             cursor = self._conn.execute(
                 f"DELETE FROM {_TABLE} WHERE {' AND '.join(clauses)}", tuple(params)
             )
+            wires = self._conn.execute(
+                f"DELETE FROM {_WIRE_TABLE} WHERE {' AND '.join(wire_clauses)}",
+                tuple(wire_params),
+            )
             self._conn.commit()
-        return cursor.rowcount
+        return cursor.rowcount + wires.rowcount
 
     def quotas(self, now: float | None = None) -> tuple[Quota, ...]:
         """What each provider last published about its request quota.
