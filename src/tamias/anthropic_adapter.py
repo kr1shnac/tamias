@@ -187,10 +187,16 @@ def usage_from_anthropic(raw: Any) -> Usage:
     )
 
 
-def cost_for_anthropic(model: str, usage: Usage, sheet: PriceSheet) -> CostBreakdown:
+def cost_for_anthropic(
+    model: str,
+    usage: Usage,
+    sheet: PriceSheet,
+    *,
+    aliases: tuple[str, ...] = (),
+) -> CostBreakdown:
     """Price Anthropic cache usage only when its separate rates are quoted."""
-    cost = pricing.compute_cost(model, usage, sheet)
-    price = sheet.get(model)
+    cost = pricing.compute_cost(model, usage, sheet, aliases=aliases)
+    price, _ = pricing.price_for(sheet, model, aliases)
     if price is None:
         return cost
 
@@ -492,6 +498,7 @@ def register_routes(
     remember_limit = getattr(app.state, "remember_limit", None)
     remember_transport_failure = getattr(app.state, "remember_transport_failure", None)
     retry_target = getattr(app.state, "retry_target", None)
+    capabilities = getattr(app.state, "registry", None)
 
     def current(session_id: str, model: str) -> SessionState:
         """The session's state, registering it on the session's first request.
@@ -612,7 +619,8 @@ def register_routes(
         generation_id: object,
     ) -> None:
         """The synchronous half of :func:`record`: price it, then append it."""
-        cost = cost_for_anthropic(model_used, usage, sheet)
+        aliases = capabilities.aliases(model_used) if capabilities is not None else ()
+        cost = cost_for_anthropic(model_used, usage, sheet, aliases=aliases)
         store.log_request(
             datetime.now(UTC).isoformat(timespec="milliseconds"),
             session_id,

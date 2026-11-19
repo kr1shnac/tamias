@@ -2733,7 +2733,7 @@ def service_install(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            if not can_price(target, sheet):
+            if not can_price(target, sheet, info.aliases):
                 print(
                     f"tamias service install: target {target!r} is not priced "
                     f"by {args.prices}",

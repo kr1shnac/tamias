@@ -12,7 +12,14 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from tamias.pricing import ModelPrice, PriceSheet, compute_cost, load_price_sheet  # noqa: E402
+from tamias.pricing import (  # noqa: E402
+    ModelPrice,
+    PriceSheet,
+    can_price,
+    compute_cost,
+    load_price_sheet,
+    price_for,
+)
 from tamias.types import Usage  # noqa: E402
 
 
@@ -550,3 +557,78 @@ def test_the_bundled_default_sheet_is_present_and_prices_above_zero() -> None:
     assert any(
         price.input is not None and price.input > 0 for price in sheet.models.values()
     ), "the bundled sheet must price at least one model above zero (F-20)"
+
+
+# ---------- registry aliases (D6) ----------
+
+def _alias_sheet() -> PriceSheet:
+    return PriceSheet(
+        date="2026-11-01",
+        models={
+            "stepfun/step-5-preview": ModelPrice(input=1.0, output=2.0),
+            "own-id": ModelPrice(input=10.0, output=20.0),
+            "shared-id": ModelPrice(input=100.0, output=200.0),
+        },
+    )
+
+
+def test_an_alias_supplies_the_rate_when_the_id_is_unpriced() -> None:
+    sheet = _alias_sheet()
+
+    cost = compute_cost(
+        "stepfun-ai/step-5-preview",
+        Usage(1_000_000, 1_000_000, 0, None),
+        sheet,
+        aliases=("stepfun/step-5-preview",),
+    )
+
+    assert cost.usd == pytest.approx(3.0)
+    assert "priced as alias 'stepfun/step-5-preview'" in cost.formula
+
+
+def test_the_models_own_price_wins_over_an_alias() -> None:
+    sheet = _alias_sheet()
+
+    cost = compute_cost(
+        "own-id",
+        Usage(1_000_000, 0, 0, None),
+        sheet,
+        aliases=("shared-id",),
+    )
+
+    assert cost.usd == pytest.approx(10.0)
+    assert "alias" not in cost.formula
+
+
+def test_the_first_priced_alias_wins_and_price_for_names_it() -> None:
+    sheet = _alias_sheet()
+
+    price, priced_as = price_for(
+        sheet, "stepfun-ai/step-5-preview", ("missing", "stepfun/step-5-preview")
+    )
+
+    assert price is not None
+    assert priced_as == "stepfun/step-5-preview"
+
+
+def test_an_unpriced_model_names_the_aliases_it_tried() -> None:
+    sheet = PriceSheet(date="2026-11-01", models={})
+
+    cost = compute_cost(
+        "stepfun-ai/step-5-preview",
+        Usage(1_000_000, 0, 0, None),
+        sheet,
+        aliases=("a", "b"),
+    )
+
+    assert cost.usd is None
+    assert "aliases" in cost.formula
+    assert "'a'" in cost.formula and "'b'" in cost.formula
+
+
+def test_can_price_follows_an_alias() -> None:
+    sheet = _alias_sheet()
+
+    assert not can_price("stepfun-ai/step-5-preview", sheet)
+    assert can_price("stepfun-ai/step-5-preview", sheet, ("stepfun/step-5-preview",))
+    assert not can_price("nothing", sheet, ("also-nothing",))

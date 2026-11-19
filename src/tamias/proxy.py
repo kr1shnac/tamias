@@ -894,7 +894,7 @@ def _verify_active_target(
                 "(its registry entry has tools = false); every routed step is a "
                 "tool-loop step, so the target must be able to continue the loop"
             )
-        if not pricing.can_price(target, sheet):
+        if not pricing.can_price(target, sheet, info.aliases):
             raise ValueError(
                 f"active routing target {target!r} is not priced by the price sheet: "
                 "an unpriced request settles as UNKNOWN, which a budget cannot "
@@ -1172,9 +1172,12 @@ def create_app(
             # The requested model may sit outside the configured cheap pool.
             # Its own price is what decides whether a pool member is actually
             # cheaper, so price it here even though it cannot be a target.
+            requested_aliases = capabilities.aliases(model_requested)
             costs.setdefault(
                 model_requested,
-                candidates.blended_cost(sheet.get(model_requested)),
+                candidates.blended_cost(
+                    pricing.price_for(sheet, model_requested, requested_aliases)[0]
+                ),
             )
         limited: tuple[str, ...] = ()
         if model_requested:
@@ -1387,7 +1390,9 @@ def create_app(
         path: object,
     ) -> None:
         """The synchronous half of :func:`record`: price it, then append it."""
-        cost = pricing.compute_cost(model_used, usage, sheet)
+        cost = pricing.compute_cost(
+            model_used, usage, sheet, aliases=capabilities.aliases(model_used)
+        )
         metered.log_request(
             datetime.now(UTC).isoformat(timespec="milliseconds"),
             session_id,
@@ -1536,7 +1541,9 @@ def create_app(
             return _budget_needs_model(key) if metered and limits.priced else None
         if not metered:
             return _unmetered_forbidden(named)
-        if limits.priced and not pricing.can_price(named, sheet):
+        if limits.priced and not pricing.can_price(
+            named, sheet, capabilities.aliases(named)
+        ):
             return _unpriced_forbidden(named)
         # Settling is driven by this variable, read when the request is logged.
         CURRENT_KEY_ID.set(key.key_id)

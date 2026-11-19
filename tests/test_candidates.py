@@ -38,6 +38,7 @@ def model(
     context_window: int = 128_000,
     modality: str = "text",
     quality: float | None = None,
+    aliases: tuple[str, ...] = (),
 ) -> ModelInfo:
     return ModelInfo(
         id=model_id,
@@ -48,6 +49,7 @@ def model(
         efforts=("low", "high") if reasoning else (),
         modality=modality,
         quality=quality,
+        aliases=aliases,
     )
 
 
@@ -132,6 +134,22 @@ def test_supply_gate_refuses_an_unpriced_model_only_when_accounting_requires_it(
     assert lenient.ids() == ("mystery",)
     assert strict.ids() == ()
     assert strict.rejected[0].reason == "unpriced"
+
+
+def test_an_alias_makes_a_model_priceable():
+    """A sheet that spells the id differently is still a price, not a gap."""
+    aliased = model("stepfun-ai/step-5", aliases=("stepfun/step-5",))
+    prices = sheet(**{"stepfun/step-5": (1.0, 2.0)})
+
+    pool = build_pool(
+        registry=registry(aliased), sheet=prices, require_priced=True
+    )
+
+    assert pool.ids() == ("stepfun-ai/step-5",)
+    assert pool.candidates[0].cost == pytest.approx(blended_cost(
+        ModelPrice(input=1.0, output=2.0)
+    ))
+    assert pool.candidates[0].cost_label() != "unpriced"
 
 
 def test_health_gate_refuses_a_model_the_ledger_locked_out():

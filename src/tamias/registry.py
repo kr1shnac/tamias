@@ -69,6 +69,14 @@ class ModelInfo:
     quality: float | None = None
     """Declared 0-100 capability score, or ``None`` to derive one."""
 
+    aliases: tuple[str, ...] = ()
+    """Other ids the price sheet may list this model under.
+
+    Used **only** for price lookup: a provider that serves ``stepfun-ai/step-5``
+    can be priced by a sheet that spells it ``stepfun/step-5``.  Aliases never
+    enter routing, capability checks or the model list.
+    """
+
 
 class Registry:
     """An immutable-by-convention lookup over known models."""
@@ -106,6 +114,11 @@ class Registry:
     def efforts(self, model_id: str) -> tuple[str, ...]:
         info = self._models.get(model_id)
         return info.efforts if info else ()
+
+    def aliases(self, model_id: str) -> tuple[str, ...]:
+        """Other ids the price sheet may list this model under."""
+        info = self._models.get(model_id)
+        return info.aliases if info else ()
 
     def resolve_effort(self, model_id: str, desired: str) -> str | None:
         """The effort to send, or ``None`` when the model takes no effort field.
@@ -151,6 +164,7 @@ _MODEL_KEYS = (
     "efforts",
     "modality",
     "quality",
+    "aliases",
 )
 
 
@@ -227,6 +241,25 @@ def _parse_model(entry: object, index: int, seen: set[str]) -> ModelInfo:
             raise RegistryError(f"{where}: 'quality' must be between 0 and 100")
         quality = float(quality)
 
+    raw_aliases = entry.get("aliases", [])
+    if not isinstance(raw_aliases, list) or not all(
+        isinstance(item, str) for item in raw_aliases
+    ):
+        raise RegistryError(f"{where}: 'aliases' must be an array of strings")
+
+    aliases: list[str] = []
+    for alias in raw_aliases:
+        if not alias.strip():
+            raise RegistryError(f"{where}: 'aliases' entries must be non-empty strings")
+        alias = alias.strip()
+        if alias == model_id:
+            raise RegistryError(
+                f"{where}: alias {alias!r} is the model's own id; remove it"
+            )
+        if alias in aliases:
+            raise RegistryError(f"{where}: duplicate alias {alias!r}")
+        aliases.append(alias)
+
     seen.add(model_id)
 
     return ModelInfo(
@@ -238,6 +271,7 @@ def _parse_model(entry: object, index: int, seen: set[str]) -> ModelInfo:
         efforts=tuple(efforts),
         modality=modality.strip(),
         quality=quality,
+        aliases=tuple(aliases),
     )
 
 

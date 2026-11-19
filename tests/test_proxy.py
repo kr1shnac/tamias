@@ -23,6 +23,7 @@ from mock_upstream import (
 from tamias import pricing, proxy, session
 from tamias import store as store_module
 from tamias.pricing import ModelPrice, PriceSheet
+from tamias.registry import ModelInfo, Registry
 from tamias.router import RouterConfig
 from tamias.types import CostBreakdown, Decision, Usage
 
@@ -383,6 +384,45 @@ async def test_missing_model_is_logged_as_unknown(
     assert store.last["model_requested"] == "unknown"
     assert store.last["model_used"] == "unknown"
     assert store.last["cost"].usd is None
+
+
+async def test_a_model_is_priced_through_its_registry_alias(
+    upstream: FastAPI, store: FakeStore
+) -> None:
+    """The sheet's spelling gap must not make a served model unpriceable."""
+    sheet = PriceSheet(
+        date="2026-11-01",
+        models={
+            "stepfun/step-5": ModelPrice(input=1.0, output=2.0, cached_input=0.5)
+        },
+    )
+    registry = Registry(
+        {
+            "stepfun-ai/step-5": ModelInfo(
+                id="stepfun-ai/step-5",
+                provider="nvidia",
+                context_window=128_000,
+                tools=True,
+                aliases=("stepfun/step-5",),
+            )
+        }
+    )
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet,
+        "shadow",
+        registry=registry,
+        transport=StreamingASGITransport(upstream),
+    )
+
+    async with as_client(app) as http_client:
+        await http_client.post(
+            "/v1/chat/completions", content=make_body("stepfun-ai/step-5")
+        )
+
+    assert store.last["cost"].usd is not None
+    assert "priced as alias 'stepfun/step-5'" in store.last["cost"].formula
 
 
 async def test_shadow_decision_is_recorded_but_not_applied(

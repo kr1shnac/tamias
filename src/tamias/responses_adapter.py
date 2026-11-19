@@ -240,6 +240,7 @@ def register_routes(
     # remembered for the routes that do route, and for ``/limits``.
     remember_limit = getattr(app.state, "remember_limit", None)
     catalogue = getattr(app.state, "providers", None)
+    capabilities = getattr(app.state, "registry", None)
 
     def _log_request(
         session_id: str,
@@ -254,13 +255,14 @@ def register_routes(
         failure_type: str | None,
     ) -> None:
         """The synchronous half of :func:`record`: append it, meter-only."""
+        aliases = capabilities.aliases(model_used) if capabilities is not None else ()
         store.log_request(
             datetime.now(UTC).isoformat(timespec="milliseconds"),
             session_id,
             model_requested,
             model_used,
             usage,
-            pricing.compute_cost(model_used, usage, sheet),
+            pricing.compute_cost(model_used, usage, sheet, aliases=aliases),
             round((time.perf_counter() - started) * 1000.0),
             str(status),
             Decision(action="STAY", target_model=None, reason="responses route is meter-only"),

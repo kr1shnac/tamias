@@ -28,7 +28,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from tamias.limits import LimitLedger
-from tamias.pricing import ModelPrice, PriceSheet
+from tamias.pricing import ModelPrice, PriceSheet, price_for
 from tamias.providers import ProviderCatalogue
 from tamias.registry import ModelInfo, Registry
 
@@ -252,7 +252,9 @@ def _supply_rejection(
         if not provider.configured:
             return f"provider {provider.name} has no credential"
     if require_priced:
-        price = sheet.get(info.id) if sheet is not None else None
+        price = (
+            price_for(sheet, info.id, info.aliases)[0] if sheet is not None else None
+        )
         if blended_cost(price) is None:
             return "unpriced"
     return None
@@ -329,7 +331,9 @@ def build_pool(
             rejected.append(Rejection(info.id, provider_name, HEALTH, health))
             continue
 
-        price = sheet.get(info.id) if sheet is not None else None
+        price = (
+            price_for(sheet, info.id, info.aliases)[0] if sheet is not None else None
+        )
         candidates.append(
             Candidate(
                 model=info.id,

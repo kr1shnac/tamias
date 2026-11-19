@@ -2,7 +2,8 @@
 
 import math
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ __all__ = [
     "load_price_sheet",
     "can_price",
     "compute_cost",
+    "price_for",
     "assume_cache_warm",
 ]
 
@@ -211,7 +213,31 @@ def _show(value: float | int | None) -> str:
     return UNKNOWN if value is None else repr(value)
 
 
-def can_price(model: str, sheet: PriceSheet) -> bool:
+def price_for(
+    sheet: PriceSheet, model: str, aliases: Iterable[str] = ()
+) -> tuple[ModelPrice | None, str | None]:
+    """The sheet entry for ``model``, or the first alias that has one.
+
+    Returns ``(entry, priced_as)`` where ``priced_as`` is the id the entry was
+    found under.  An id present in the sheet always wins over any alias, so an
+    alias can never shadow a real entry.  ``(None, None)`` means neither the id
+    nor any alias is priced.
+    """
+    price = sheet.get(model)
+    if price is not None:
+        return price, model
+    for alias in aliases:
+        if alias == model:
+            continue
+        price = sheet.get(alias)
+        if price is not None:
+            return price, alias
+    return None, None
+
+
+def can_price(
+    model: str, sheet: PriceSheet, aliases: Iterable[str] = ()
+) -> bool:
     """Whether :func:`compute_cost` can ever produce a USD for ``model``.
 
     A budget cannot be enforced by spending against a cost that is always
@@ -223,7 +249,7 @@ def can_price(model: str, sheet: PriceSheet) -> bool:
     here -- it can only make a specific usage unknown, while the reservation
     ceiling is bounded by the model's quoted rates.
     """
-    price = sheet.get(model)
+    price, _ = price_for(sheet, model, aliases)
     if price is None or price.tiers:
         return False
     return price.input is not None and price.output is not None
@@ -258,7 +284,9 @@ def assume_cache_warm(usage: Usage) -> Usage:
     )
 
 
-def compute_cost(model: str, usage: Usage, sheet: PriceSheet) -> CostBreakdown:
+def compute_cost(
+    model: str, usage: Usage, sheet: PriceSheet, *, aliases: Iterable[str] = ()
+) -> CostBreakdown:
     # Rule 0 begins here.  A provider-billed amount (usage.provider_cost_usd) is
     # a measurement, never a substitute for this arithmetic: it is carried out
     # separately in its own stored column, and the sheet calculation below is
@@ -266,18 +294,34 @@ def compute_cost(model: str, usage: Usage, sheet: PriceSheet) -> CostBreakdown:
     # billed number as the formula's result is exactly the conflation the
     # billing/computed separation exists to prevent.
 
-    price = sheet.get(model)
+    price, priced_as = price_for(sheet, model, aliases)
     if price is None:
+        tried = ""
+        if aliases:
+            tried = f" (also tried aliases: {', '.join(repr(alias) for alias in aliases)})"
         return CostBreakdown(
             usd=None,
             formula=(
                 f"usd = unknown: model {model!r} is not in price sheet {sheet.date}, "
-                "so no rate is known"
+                f"so no rate is known{tried}"
             ),
             price_sheet_date=sheet.date,
             source="unknown",
         )
 
+    result = _compute_cost_with_price(model, usage, sheet, price)
+    if priced_as is not None and priced_as != model:
+        # The arithmetic is unchanged; the note records which id supplied the
+        # rates so an audited row can explain a price the sheet lists elsewhere.
+        result = replace(
+            result, formula=f"{result.formula}; priced as alias {priced_as!r}"
+        )
+    return result
+
+
+def _compute_cost_with_price(
+    model: str, usage: Usage, sheet: PriceSheet, price: ModelPrice
+) -> CostBreakdown:
     # A tiered entry (long-context tiers and the like) is priced by rules this
     # arithmetic does not implement.  Quoting its base rate would understate
     # some requests and overstate others, so the cost is UNKNOWN instead.
