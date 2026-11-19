@@ -88,6 +88,10 @@ from tamias.router import EASY_TOOLS, RouterConfig
 from tamias.router_config import load_router_config
 from tamias.store import Store
 from tamias.types import Usage
+from tamias.upstream import (
+    DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+)
 
 #: Default model-feed URL. Two argument parsers below refer to it; the constant
 #: itself now lives in :mod:`tamias.pricing_fetch`, alongside the Decimal-exact
@@ -998,6 +1002,8 @@ def build_serve_app(
     providers: object = None,
     limits: object = None,
     misroute: object = None,
+    first_chunk_timeout: float | None = None,
+    stream_idle_timeout: float | None = None,
 ) -> Any:
     """Build the proxy ASGI app for ``tamias serve``, without starting a server.
 
@@ -1044,6 +1050,8 @@ def build_serve_app(
         providers=providers,
         limits=limits,
         misroute=misroute,
+        first_chunk_timeout=first_chunk_timeout,
+        stream_idle_timeout=stream_idle_timeout,
     )
     app.state.store = store
     return app
@@ -1553,6 +1561,8 @@ def serve(args: argparse.Namespace) -> int:
             enabled=bool(args.misroute_penalty),
             escalate_turns=args.misroute_turns,
         ),
+        first_chunk_timeout=args.first_chunk_timeout,
+        stream_idle_timeout=args.stream_idle_timeout,
     )
     if len(catalogue):
         target = " + ".join(catalogue.names())
@@ -3621,6 +3631,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"limit concurrent in-flight requests (default: {DEFAULT_MAX_CONCURRENCY}, "
         f"overridable via ${MAX_CONCURRENCY_ENV}; 0 disables the limit)",
+    )
+    serve_parser.add_argument(
+        "--first-chunk-timeout",
+        type=float,
+        default=DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="how long a streamed upstream may take to produce its first body byte "
+        f"before the request fails over (default: {DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS:g})",
+    )
+    serve_parser.add_argument(
+        "--stream-idle-timeout",
+        type=float,
+        default=DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help="longest silence allowed between streamed upstream chunks before the "
+        f"stream ends with a timeout (default: {DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS:g})",
     )
     serve_parser.add_argument(
         "--manifest",

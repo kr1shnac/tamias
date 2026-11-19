@@ -103,6 +103,7 @@ FAILURE_TYPES = frozenset(
         "protocol_error",
         "timeout",
         "transport",
+        "client_disconnect",
     }
 )
 

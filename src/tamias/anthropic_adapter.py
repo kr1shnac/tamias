@@ -37,14 +37,14 @@ import json
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from tamias import limits as limits_mod
 from tamias import pricing, router, session
@@ -53,7 +53,20 @@ from tamias import sse as sse_module
 from tamias.pricing import PriceSheet
 from tamias.router import RouterConfig
 from tamias.types import CostBreakdown, Decision, SessionState, Usage
-from tamias.upstream import STREAM, UpstreamFailure, classify_http_error
+from tamias.upstream import (
+    CLIENT_DISCONNECT,
+    DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
+    SETUP,
+    STREAM,
+    TrackedStreamingResponse,
+    UpstreamFailure,
+    classify_http_error,
+    first_chunk,
+    shielded,
+    stream_failure,
+    timed_chunks,
+)
 from tamias.upstream import send as upstream_send
 
 logger = logging.getLogger("tamias.anthropic")
@@ -450,10 +463,17 @@ def register_routes(
         timeout = getattr(app.state, "upstream_timeout_seconds", 600.0)
         client = httpx.AsyncClient(timeout=timeout, transport=transport)
         app.state.upstream_client = client
+    first_chunk_timeout = getattr(
+        app.state, "first_chunk_timeout_seconds", DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS
+    )
+    stream_idle_timeout = getattr(
+        app.state, "stream_idle_timeout_seconds", DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
+    )
 
     # Published by ``proxy.create_app`` so every route asks the same two
     # questions: what refused this model, and what may replace it.
     remember_limit = getattr(app.state, "remember_limit", None)
+    remember_transport_failure = getattr(app.state, "remember_transport_failure", None)
     retry_target = getattr(app.state, "retry_target", None)
 
     def current(session_id: str, model: str) -> SessionState:
@@ -644,6 +664,34 @@ def register_routes(
                 status,
             )
 
+    async def cancelled_row(report: Mapping[str, Any]) -> None:
+        """The one row a request whose caller walked away mid-flight gets.
+
+        The chat route's row of the same name, on this route's ``record``: the
+        caller left while the upstream was still being waited on, the upstream
+        was paid, so the request is metered rather than dropped.  Token counts
+        are UNKNOWN and the status is the proxy's own 502-class answer.
+        """
+        awaited = report.get("session_id")
+        if awaited is None:
+            return
+        model = report["model_requested"]
+        await shielded(
+            record(
+                awaited,
+                model,
+                model,
+                Usage(None, None, None, None),
+                report["started"],
+                502,
+                report["decision"],
+                report["project"],
+                failure_stage=SETUP,
+                failure_type=CLIENT_DISCONNECT,
+            )
+        )
+        advance(awaited, model, report["decision"], model)
+
     async def _stream_messages(
         upstream: httpx.Response,
         session_id: str,
@@ -651,12 +699,16 @@ def register_routes(
         decision: Decision,
         started: float,
         project: object,
+        first: bytes,
+        chunks: AsyncIterator[bytes],
+        timeout_failure: UpstreamFailure | None,
     ) -> AsyncIterator[bytes]:
         collector = AnthropicStreamUsage()
         failure: UpstreamFailure | None = None
+        client_gone = False
         assembler = sse_module.SseAssembler()
         try:
-            async for chunk in upstream.aiter_bytes():
+            async for chunk in timed_chunks(chunks, first, stream_idle_timeout):
                 yield chunk
                 events = list(assembler.feed(chunk))
                 for event in events:
@@ -668,31 +720,61 @@ def register_routes(
                             payload = None
                         if payload is not None:
                             collector._process_anthropic_payload_v2(payload)
+        except UpstreamFailure as exc:
+            failure = exc
+            raise
         except httpx.HTTPError as exc:
             # The response had already started; the meter still records the
             # cancellation as one coded row rather than a silent gap.
             failure = UpstreamFailure(STREAM, classify_http_error(exc))
             raise
+        except (asyncio.CancelledError, GeneratorExit):
+            # Bytes were already relayed, so a caller that leaves is its own kind
+            # of ending: the row says who walked away rather than blaming the
+            # provider, and it keeps the status the provider did answer with.
+            client_gone = True
+            raise
         finally:
-            await upstream.aclose()
+            # Both awaits have to finish even though the caller has gone: the
+            # upstream release, and the row recording what it did report.
+            await shielded(upstream.aclose())
             model_used = _model_name(collector.model)
-            await record(
-                session_id,
-                model_requested,
-                model_used,
-                collector.usage(),
-                started,
-                502 if failure is not None else upstream.status_code,
-                decision,
-                project,
-                failure_stage=failure.stage if failure is not None else None,
-                failure_type=failure.failure_type if failure is not None else None,
-                generation_id=collector.generation_id,
+            stage, kind = stream_failure(failure, client_gone)
+            if stage is None and timeout_failure is not None:
+                stage, kind = timeout_failure.stage, timeout_failure.failure_type
+            await shielded(
+                record(
+                    session_id,
+                    model_requested,
+                    model_used,
+                    collector.usage(),
+                    started,
+                    502 if failure is not None else upstream.status_code,
+                    decision,
+                    project,
+                    failure_stage=stage,
+                    failure_type=kind,
+                    generation_id=collector.generation_id,
+                )
             )
             advance(session_id, model_used, decision, model_requested)
 
     @app.post(MESSAGES_PATH)
     async def messages(request: Request) -> Response:
+        """The metered Messages route: one row, however the request ends.
+
+        A thin guard around :func:`_messages`, because a caller can walk away
+        while the upstream is still being waited on; the cancellation lands
+        inside the handler and the request would otherwise go unrecorded.
+        """
+        report: dict[str, Any] = {}
+        try:
+            return await _messages(request, report)
+        except asyncio.CancelledError:
+            await cancelled_row(report)
+            raise
+
+    async def _messages(request: Request, report: dict[str, Any]) -> Response:
         raw = await request.body()
         try:
             body = json.loads(raw)
@@ -753,6 +835,14 @@ def register_routes(
 
         outgoing = build(routed_model)
         started = time.perf_counter()
+        # What a row needs if the caller leaves before the upstream answers.
+        report.update(
+            session_id=session_id,
+            model_requested=model_requested,
+            decision=decision,
+            started=started,
+            project=getattr(request.state, "project", None),
+        )
 
         if not body.get("stream"):
             try:
@@ -914,7 +1004,93 @@ def register_routes(
                     return _upstream_failure_response()
                 if remember_limit is not None:
                     remember_limit(running_model, upstream)
-        return StreamingResponse(
+
+        # No body byte has reached the caller yet, so a silent provider can
+        # still be failed over exactly like a 504.
+        timeout_failure: UpstreamFailure | None = None
+        chunks: AsyncIterator[bytes]
+        if upstream.status_code < 400:
+            try:
+                first, chunks = await first_chunk(upstream, first_chunk_timeout)
+            except httpx.HTTPError as exc:
+                await upstream.aclose()
+                failure = UpstreamFailure(STREAM, classify_http_error(exc))
+                await record(
+                    session_id,
+                    model_requested,
+                    model_requested,
+                    Usage(None, None, None, None),
+                    started,
+                    502,
+                    decision,
+                    getattr(request.state, "project", None),
+                    failure_stage=failure.stage,
+                    failure_type=failure.failure_type,
+                )
+                advance(session_id, model_requested, decision, model_requested)
+                return _upstream_failure_response()
+            except UpstreamFailure as exc:
+                timeout_failure = exc
+                await upstream.aclose()
+                if remember_transport_failure is not None:
+                    remember_transport_failure(running_model)
+                fallback = retry_target(body, running_model) if retry_target is not None else ""
+                if fallback:
+                    decision, applied = router.availability_switch(
+                        decision,
+                        requested=model_requested,
+                        target=fallback,
+                        reason=(
+                            f"upstream timeout on {running_model}: retried on {fallback}"
+                        ),
+                        enabled=router_mode != "off",
+                        allowed=None if allowed_models is None else allowed_models(request),
+                    )
+                else:
+                    applied = None
+                if applied is None:
+                    await record(
+                        session_id,
+                        model_requested,
+                        model_requested,
+                        Usage(None, None, None, None),
+                        started,
+                        502,
+                        decision,
+                        getattr(request.state, "project", None),
+                        failure_stage=exc.stage,
+                        failure_type=exc.failure_type,
+                    )
+                    advance(session_id, model_requested, decision, model_requested)
+                    return _upstream_failure_response()
+                routed_model = applied
+                running_model = applied
+                try:
+                    upstream = await upstream_send(client, build(applied), stream=True)
+                    first, chunks = await first_chunk(upstream, first_chunk_timeout)
+                except UpstreamFailure as retry_exc:
+                    await upstream.aclose()
+                    if remember_transport_failure is not None:
+                        remember_transport_failure(running_model)
+                    await record(
+                        session_id,
+                        model_requested,
+                        model_requested,
+                        Usage(None, None, None, None),
+                        started,
+                        502,
+                        decision,
+                        getattr(request.state, "project", None),
+                        failure_stage=retry_exc.stage,
+                        failure_type=retry_exc.failure_type,
+                    )
+                    advance(session_id, model_requested, decision, model_requested)
+                    return _upstream_failure_response()
+                if remember_limit is not None:
+                    remember_limit(running_model, upstream)
+        else:
+            first, chunks = b"", upstream.aiter_bytes()
+        return TrackedStreamingResponse(
             _stream_messages(
                 upstream,
                 session_id,
@@ -922,6 +1098,9 @@ def register_routes(
                 decision,
                 started,
                 getattr(request.state, "project", None),
+                first,
+                chunks,
+                timeout_failure,
             ),
             status_code=upstream.status_code,
             headers={
