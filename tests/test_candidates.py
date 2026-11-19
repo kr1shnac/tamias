@@ -147,6 +147,38 @@ def test_health_gate_refuses_a_model_the_ledger_locked_out():
     assert pool.rejected[0].gate == HEALTH
 
 
+def test_health_gate_is_scoped_to_the_wire_that_earned_the_cooldown():
+    ledger = LimitLedger(":memory:")
+    ledger.record("openrouter", "cheap", 404, wire="messages")
+
+    chat = build_pool(
+        registry=registry(model("cheap")),
+        limits=ledger,
+        wire="chat",
+    )
+    messages = build_pool(
+        registry=registry(model("cheap")),
+        limits=ledger,
+        wire="messages",
+    )
+
+    assert chat.ids() == ("cheap",)
+    assert messages.ids() == ()
+
+
+def test_a_chat_cooldown_does_not_cool_the_messages_wire():
+    ledger = LimitLedger(":memory:")
+    ledger.record("openrouter", "cheap", 404, wire="chat")
+
+    chat = build_pool(registry=registry(model("cheap")), limits=ledger, wire="chat")
+    messages = build_pool(
+        registry=registry(model("cheap")), limits=ledger, wire="messages"
+    )
+
+    assert chat.ids() == ()
+    assert messages.ids() == ("cheap",)
+
+
 def test_health_gate_refuses_every_model_of_a_rejected_provider():
     ledger = LimitLedger(":memory:")
     ledger.record("openrouter", "cheap", 401)

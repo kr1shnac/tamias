@@ -161,14 +161,21 @@ def responses_object(model: str) -> dict[str, Any]:
 class Recorder:
     """Remembers every upstream request, and answers per host and wire."""
 
-    def __init__(self, fail: dict[str, int] | None = None) -> None:
+    def __init__(
+        self, fail: dict[str, int] | None = None, *, fail_on_path: str | None = None
+    ) -> None:
         self.requests: list[httpx.Request] = []
         self.fail = fail or {}
+        self.fail_on_path = fail_on_path
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         host = request.url.host
         status = self.fail.get(host)
+        if self.fail_on_path is not None and not request.url.path.endswith(
+            self.fail_on_path
+        ):
+            status = None
         if status is not None:
             return httpx.Response(
                 status,
@@ -177,7 +184,7 @@ class Recorder:
             )
         body = json.loads(request.content)
         model = body.get("model", "unknown")
-        if request.url.path == "/v1/messages":
+        if request.url.path.endswith("/v1/messages"):
             if body.get("stream"):
                 return httpx.Response(
                     200,
@@ -185,8 +192,25 @@ class Recorder:
                     headers={"content-type": "text/event-stream"},
                 )
             return httpx.Response(200, json=anthropic_message(model))
-        if request.url.path == "/v1/responses":
+        if request.url.path.endswith("/v1/responses"):
             return httpx.Response(200, json=responses_object(model))
+        if request.url.path.endswith("/v1/chat/completions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                },
+            )
         return httpx.Response(404, json={"error": {"message": "wrong wire"}})
 
 
@@ -227,6 +251,15 @@ def message_body(model: str, **extra: Any) -> dict[str, Any]:
     body: dict[str, Any] = {
         "model": model,
         "max_tokens": 16,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    body.update(extra)
+    return body
+
+
+def chat_body(model: str, **extra: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "model": model,
         "messages": [{"role": "user", "content": "hi"}],
     }
     body.update(extra)
@@ -292,7 +325,7 @@ async def test_a_messages_limit_is_remembered_for_the_next_request():
     app = build(recorder, FakeStore(), limits=ledger)
 
     await post(app, "/v1/messages", message_body(MODEL_A))
-    assert ledger.is_limited("openrouter", MODEL_A)
+    assert ledger.is_limited("openrouter", MODEL_A, wire="messages")
 
     before = len(recorder.requests)
     await post(app, "/v1/messages", message_body(MODEL_A))
@@ -311,11 +344,31 @@ async def test_a_messages_404_is_learned_as_unavailable_not_as_a_rate_limit():
     response = await post(app, "/v1/messages", message_body(MODEL_A))
 
     assert response.status_code == 200
-    limit = ledger.get("openrouter", MODEL_A)
+    limit = ledger.get("openrouter", MODEL_A, wire="messages")
     assert limit is not None
     assert limit.status == 404
     assert "not offered" in limit.reason
     assert limit.remaining() > 3600, "a 404 is remembered for hours, not the 60s first strike"
+
+
+async def test_a_messages_404_does_not_cool_the_chat_wire():
+    """The regression F2 names: a wire-specific 404 must not poison chat."""
+    recorder = Recorder(
+        fail={"openrouter.ai": 404}, fail_on_path="/v1/messages"
+    )
+    ledger = LimitLedger(":memory:")
+    app = build(recorder, FakeStore(), limits=ledger)
+
+    await post(app, "/v1/messages", message_body(MODEL_A))
+    assert ledger.is_limited("openrouter", MODEL_A, wire="messages")
+
+    before = len(recorder.requests)
+    response = await post(app, "/v1/chat/completions", chat_body(MODEL_A))
+
+    assert response.status_code == 200
+    assert [request.url.host for request in recorder.requests[before:]] == [
+        "openrouter.ai"
+    ]
 
 
 async def test_a_messages_model_no_provider_serves_is_refused_not_relayed():
@@ -340,7 +393,7 @@ async def test_a_responses_limit_is_learned_and_never_retried():
 
     assert response.status_code == 429
     assert [request.url.host for request in recorder.requests] == ["openrouter.ai"]
-    assert ledger.is_limited("openrouter", MODEL_A)
+    assert ledger.is_limited("openrouter", MODEL_A, wire="responses")
 
 
 async def test_a_responses_model_no_provider_serves_is_refused_not_relayed():

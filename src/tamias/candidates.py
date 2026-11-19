@@ -263,6 +263,7 @@ def _health_rejection(
     catalogue: ProviderCatalogue | None,
     limits: LimitLedger | None,
     now: float | None,
+    wire: str,
 ) -> str | None:
     if limits is None:
         return None
@@ -271,10 +272,10 @@ def _health_rejection(
         resolved = catalogue.provider_for(info.id)
         if resolved is not None:
             provider = resolved.name
-    provider_limit = limits.provider_limited(provider, now)
+    provider_limit = limits.provider_limited(provider, now, wire=wire)
     if provider_limit is not None:
         return f"provider cooling down {int(provider_limit.remaining(now))}s"
-    limit = limits.get(provider, info.id, now)
+    limit = limits.get(provider, info.id, now, wire=wire)
     if limit is not None:
         return f"cooling down {int(limit.remaining(now))}s ({limit.reason})"
     return None
@@ -290,6 +291,7 @@ def build_pool(
     require_priced: bool = False,
     extra_providers: Mapping[str, str] | None = None,
     now: float | None = None,
+    wire: str = "chat",
 ) -> CandidatePool:
     """Run the three gates over every known model and rank what survives.
 
@@ -322,7 +324,7 @@ def build_pool(
             rejected.append(Rejection(info.id, provider_name, SUPPLY, supply))
             continue
 
-        health = _health_rejection(info, catalogue, limits, now)
+        health = _health_rejection(info, catalogue, limits, now, wire)
         if health is not None:
             rejected.append(Rejection(info.id, provider_name, HEALTH, health))
             continue
@@ -400,6 +402,7 @@ def pool_for_models(
     needs: Needs | None = None,
     require_priced: bool = False,
     now: float | None = None,
+    wire: str = "chat",
 ) -> CandidatePool:
     """Restrict the pool to ``models`` while keeping the same gates and order.
 
@@ -415,6 +418,7 @@ def pool_for_models(
         needs=needs,
         require_priced=require_priced,
         now=now,
+        wire=wire,
     )
     return CandidatePool(
         candidates=tuple(c for c in full.candidates if c.model in allowed),

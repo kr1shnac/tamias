@@ -1142,7 +1142,9 @@ def create_app(
         request.state.project = project
         return await call_next(request)
 
-    def route_context(body: dict[str, Any], model_requested: str) -> dict[str, Any]:
+    def route_context(
+        body: dict[str, Any], model_requested: str, wire: str = "chat"
+    ) -> dict[str, Any]:
         """The three routing gates, as keyword arguments for ``decide``.
 
         Every route asks the same question -- what may this request run on, what
@@ -1151,7 +1153,7 @@ def create_app(
         forget the requested model's own quality, or move off a locked-out model
         without telling the router it was limited.
         """
-        pool = pool_for(body)
+        pool = pool_for(body, wire=wire)
         # No registry means no capability facts, so the static configured pool
         # stays authoritative rather than being replaced by an empty ranked list.
         ranked = pool.ids() if len(capabilities) else None
@@ -1170,7 +1172,9 @@ def create_app(
             )
         limited: tuple[str, ...] = ()
         if model_requested:
-            locked = limit_ledger.get(provider_of(model_requested), model_requested)
+            locked = limit_ledger.get(
+                provider_of(model_requested), model_requested, wire=wire
+            )
             if locked is not None:
                 limited = (model_requested,)
         return {
@@ -1799,22 +1803,27 @@ def create_app(
             return headers
         return catalogue.apply_auth(provider.name, headers)
 
-    def remember_transport_failure(model: str) -> None:
+    def remember_transport_failure(model: str, *, wire: str = "chat") -> None:
         """Cool a model down after a connection that never answered.
 
         ``setup``-stage failures only: a stream that dies halfway has already
         produced tokens, so the model is not unreachable, just unlucky.
         """
         provider = provider_of(model)
-        if limit_ledger.record(provider, model, limits_mod.TRANSPORT_FAILURE) is not None:
+        if (
+            limit_ledger.record(
+                provider, model, limits_mod.TRANSPORT_FAILURE, wire=wire
+            )
+            is not None
+        ):
             logger.info(
                 "transport failure provider=%s model=%s; cooling down",
                 provider or "-",
                 model,
             )
 
-    def pool_for(body: dict[str, Any]) -> candidates.CandidatePool:
-        """Run the three routing gates for this request.
+    def pool_for(body: dict[str, Any], *, wire: str = "chat") -> candidates.CandidatePool:
+        """Run the three routing gates for this request's wire.
 
         An explicit ``--cheap-model`` list stays an allowlist: a deployment that
         named its cheap models must not be silently widened to everything the
@@ -1833,12 +1842,13 @@ def create_app(
             # Active mode may only rewrite to a model the sheet can price: the
             # gateway reports the cost of the model that actually ran.
             "require_priced": router_mode == "active",
+            "wire": wire,
         }
         if routing.pool:
             return build(routing.pool, **kwargs)
         return build(**kwargs)
 
-    def retry_target(body: dict[str, Any], refused: str) -> str:
+    def retry_target(body: dict[str, Any], refused: str, *, wire: str = "chat") -> str:
         """The successor after ``refused`` was turned away, or ``""``.
 
         The pool is rebuilt rather than filtered: recording the refusal also
@@ -1847,7 +1857,7 @@ def create_app(
         routes ask this same question through ``app.state``.
         """
         return _next_retry_target(
-            pool_for(body),
+            pool_for(body, wire=wire),
             capabilities,
             refused,
             require_priced=router_mode == "active",
@@ -1858,12 +1868,14 @@ def create_app(
             return ""
         return catalogue.provider_name_for(model)
 
-    def remember_limit(model: str, response: httpx.Response) -> None:
-        """Record a refusal so the next request routes around it."""
+    def remember_limit(
+        model: str, response: httpx.Response, *, wire: str = "chat"
+    ) -> None:
+        """Record a refusal so the next request on this wire routes around it."""
         provider = provider_of(model)
         if response.status_code < 400:
             if provider or model:
-                limit_ledger.clear(provider, model)
+                limit_ledger.clear(provider, model, wire=wire)
             # A provider's own quota headers arrive on a *successful* response
             # too, and that is the only moment its remaining count is truthful.
             limit_ledger.record_quota(limits_mod.quota_from_headers(provider, response.headers))
@@ -1872,7 +1884,11 @@ def create_app(
         if retry_after is None:
             retry_after = _numeric_retry_after(response.headers)
         limited = limit_ledger.record(
-            provider, model, response.status_code, retry_after=retry_after
+            provider,
+            model,
+            response.status_code,
+            retry_after=retry_after,
+            wire=wire,
         )
         if limited is not None:
             logger.info(

@@ -206,10 +206,11 @@ _QUOTA_TABLE = "provider_quota"
 
 @dataclass(frozen=True)
 class Limit:
-    """One remembered lockout."""
+    """One remembered lockout, scoped to one wire."""
 
     provider: str
     model: str
+    wire: str
     until: float
     status: int
     reason: str
@@ -289,12 +290,13 @@ class LimitLedger:
 CREATE TABLE IF NOT EXISTS {_TABLE} (
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
+    wire TEXT NOT NULL DEFAULT 'chat',
     until REAL NOT NULL,
     status INTEGER NOT NULL,
     reason TEXT NOT NULL,
     strikes INTEGER NOT NULL,
     updated REAL NOT NULL,
-    PRIMARY KEY (provider, model)
+    PRIMARY KEY (provider, model, wire)
 );
 
 CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
@@ -305,6 +307,7 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
 );
 """
                 )
+                self._migrate()
                 self._conn.commit()
         except sqlite3.Error as exc:
             self._conn.close()
@@ -317,15 +320,57 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
             except OSError:
                 pass
 
+    def _migrate(self) -> None:
+        """Add the wire to an older cooldown table, keeping old rows on chat.
+
+        SQLite cannot change a primary key in place, so the migration rebuilds
+        the table: every existing row was written before wire-scoped cooldowns
+        existed, and therefore belongs to ``chat`` by definition.
+        """
+        present = {str(row[1]) for row in self._conn.execute(f"PRAGMA table_info({_TABLE})")}
+        if "wire" in present:
+            return
+        legacy = f"{_TABLE}_legacy"
+        self._conn.execute(f"ALTER TABLE {_TABLE} RENAME TO {legacy}")
+        self._conn.execute(
+            f"""
+CREATE TABLE {_TABLE} (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    wire TEXT NOT NULL DEFAULT 'chat',
+    until REAL NOT NULL,
+    status INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    strikes INTEGER NOT NULL,
+    updated REAL NOT NULL,
+    PRIMARY KEY (provider, model, wire)
+)
+"""
+        )
+        self._conn.execute(
+            f"INSERT INTO {_TABLE} "
+            "(provider, model, wire, until, status, reason, strikes, updated) "
+            f"SELECT provider, model, 'chat', until, status, reason, strikes, updated "
+            f"FROM {legacy}"
+        )
+        self._conn.execute(f"DROP TABLE {legacy}")
+
     # -- reads ---------------------------------------------------------------
 
-    def get(self, provider: str, model: str, now: float | None = None) -> Limit | None:
-        """The active lockout for one model, or ``None`` when it may run."""
+    def get(
+        self,
+        provider: str,
+        model: str,
+        now: float | None = None,
+        *,
+        wire: str = "chat",
+    ) -> Limit | None:
+        """The active lockout for one model on one wire, or ``None`` when it may run."""
         current = time.time() if now is None else now
         with self._lock:
             row = self._conn.execute(
-                f"SELECT * FROM {_TABLE} WHERE provider = ? AND model = ?",
-                (provider, model),
+                f"SELECT * FROM {_TABLE} WHERE provider = ? AND model = ? AND wire = ?",
+                (provider, model, wire),
             ).fetchone()
         if row is None:
             return None
@@ -334,31 +379,53 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
         return Limit(
             provider=str(row["provider"]),
             model=str(row["model"]),
+            wire=str(row["wire"]),
             until=float(row["until"]),
             status=int(row["status"]),
             reason=str(row["reason"]),
             strikes=int(row["strikes"]),
         )
 
-    def is_limited(self, provider: str, model: str, now: float | None = None) -> bool:
-        return self.get(provider, model, now) is not None
+    def is_limited(
+        self,
+        provider: str,
+        model: str,
+        now: float | None = None,
+        *,
+        wire: str = "chat",
+    ) -> bool:
+        return self.get(provider, model, now, wire=wire) is not None
 
-    def provider_limited(self, provider: str, now: float | None = None) -> Limit | None:
-        """The provider-wide lockout (``model == "*"``), if one is active."""
-        return self.get(provider, "*", now)
+    def provider_limited(
+        self,
+        provider: str,
+        now: float | None = None,
+        *,
+        wire: str = "chat",
+    ) -> Limit | None:
+        """The provider-wide lockout (``model == "*"``) on one wire, if active."""
+        return self.get(provider, "*", now, wire=wire)
 
-    def active(self, now: float | None = None) -> tuple[Limit, ...]:
+    def active(
+        self, now: float | None = None, *, wire: str | None = None
+    ) -> tuple[Limit, ...]:
         """Every lockout still in force, soonest-expiring first."""
         current = time.time() if now is None else now
+        if wire is None:
+            query = f"SELECT * FROM {_TABLE} WHERE until > ? ORDER BY until"
+            params: tuple[object, ...] = (current,)
+        else:
+            query = (
+                f"SELECT * FROM {_TABLE} WHERE until > ? AND wire = ? ORDER BY until"
+            )
+            params = (current, wire)
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM {_TABLE} WHERE until > ? ORDER BY until",
-                (current,),
-            ).fetchall()
+            rows = self._conn.execute(query, params).fetchall()
         return tuple(
             Limit(
                 provider=str(row["provider"]),
                 model=str(row["model"]),
+                wire=str(row["wire"]),
                 until=float(row["until"]),
                 status=int(row["status"]),
                 reason=str(row["reason"]),
@@ -377,6 +444,7 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
         *,
         retry_after: float | None = None,
         now: float | None = None,
+        wire: str = "chat",
     ) -> Limit | None:
         """Remember that ``provider`` refused ``model``; return the new lockout.
 
@@ -401,8 +469,9 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
         current = time.time() if now is None else now
         with self._lock:
             row = self._conn.execute(
-                f"SELECT strikes FROM {_TABLE} WHERE provider = ? AND model = ?",
-                (provider, target),
+                f"SELECT strikes FROM {_TABLE} "
+                "WHERE provider = ? AND model = ? AND wire = ?",
+                (provider, target, wire),
             ).fetchone()
             strikes = int(row["strikes"]) if row is not None else 0
             strikes += 1
@@ -423,32 +492,46 @@ CREATE TABLE IF NOT EXISTS {_QUOTA_TABLE} (
             until = current + seconds
             self._conn.execute(
                 f"INSERT OR REPLACE INTO {_TABLE} "
-                "(provider, model, until, status, reason, strikes, updated) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (provider, target, until, status, reason, strikes, current),
+                "(provider, model, wire, until, status, reason, strikes, updated) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (provider, target, wire, until, status, reason, strikes, current),
             )
             self._conn.commit()
         return Limit(
             provider=provider,
             model=target,
+            wire=wire,
             until=until,
             status=status,
             reason=reason,
             strikes=strikes,
         )
 
-    def clear(self, provider: str, model: str | None = None) -> int:
-        """Forget a lockout -- the model answered, or the operator fixed the key."""
+    def clear(
+        self,
+        provider: str,
+        model: str | None = None,
+        *,
+        wire: str | None = None,
+    ) -> int:
+        """Forget lockouts -- a model answered, or the operator fixed the key.
+
+        Without ``wire`` every wire is cleared, which is what the operator
+        command means; a route that learned one wire answered passes the wire
+        so it cannot erase another wire's evidence.
+        """
+        clauses = ["provider = ?"]
+        params: list[object] = [provider]
+        if model is not None:
+            clauses.append("model = ?")
+            params.append(model)
+        if wire is not None:
+            clauses.append("wire = ?")
+            params.append(wire)
         with self._lock:
-            if model is None:
-                cursor = self._conn.execute(
-                    f"DELETE FROM {_TABLE} WHERE provider = ?", (provider,)
-                )
-            else:
-                cursor = self._conn.execute(
-                    f"DELETE FROM {_TABLE} WHERE provider = ? AND model = ?",
-                    (provider, model),
-                )
+            cursor = self._conn.execute(
+                f"DELETE FROM {_TABLE} WHERE {' AND '.join(clauses)}", tuple(params)
+            )
             self._conn.commit()
         return cursor.rowcount
 

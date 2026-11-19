@@ -528,7 +528,7 @@ def register_routes(
                 body,
                 state,
                 routing,
-                **(context(body, model) if context is not None else {}),
+                **(context(body, model, "messages") if context is not None else {}),
             )
             if router_mode != "active" and not decision.availability:
                 decision = replace(decision, persisted_only=True)
@@ -863,12 +863,12 @@ def register_routes(
                 advance(session_id, model_requested, decision, model_requested)
                 return _upstream_failure_response()
             if remember_limit is not None:
-                remember_limit(running_model, upstream)
+                remember_limit(running_model, upstream, wire="messages")
             # A 429 or a 404 says nothing was generated, so the same turn can be
             # retried on a model that passed all three gates.  The refusal is
             # remembered first: that is what keeps the next request away too.
             if retry_target is not None and limits_mod.retryable(upstream.status_code):
-                fallback = retry_target(body, running_model)
+                fallback = retry_target(body, running_model, wire="messages")
                 if fallback:
                     decision, applied = router.availability_switch(
                         decision,
@@ -907,7 +907,7 @@ def register_routes(
                         advance(session_id, model_requested, decision, model_requested)
                         return _upstream_failure_response()
                     if remember_limit is not None:
-                        remember_limit(running_model, upstream)
+                        remember_limit(running_model, upstream, wire="messages")
             payload: Any = None
             try:
                 payload = upstream.json()
@@ -964,9 +964,9 @@ def register_routes(
         # be retried on another gated model without the client seeing a
         # truncated stream.
         if remember_limit is not None:
-            remember_limit(running_model, upstream)
+            remember_limit(running_model, upstream, wire="messages")
         if retry_target is not None and limits_mod.retryable(upstream.status_code):
-            fallback = retry_target(body, running_model)
+            fallback = retry_target(body, running_model, wire="messages")
             if fallback:
                 decision, applied = router.availability_switch(
                     decision,
@@ -1003,7 +1003,7 @@ def register_routes(
                     advance(session_id, model_requested, decision, model_requested)
                     return _upstream_failure_response()
                 if remember_limit is not None:
-                    remember_limit(running_model, upstream)
+                    remember_limit(running_model, upstream, wire="messages")
 
         # No body byte has reached the caller yet, so a silent provider can
         # still be failed over exactly like a 504.
@@ -1033,8 +1033,12 @@ def register_routes(
                 timeout_failure = exc
                 await upstream.aclose()
                 if remember_transport_failure is not None:
-                    remember_transport_failure(running_model)
-                fallback = retry_target(body, running_model) if retry_target is not None else ""
+                    remember_transport_failure(running_model, wire="messages")
+                fallback = (
+                    retry_target(body, running_model, wire="messages")
+                    if retry_target is not None
+                    else ""
+                )
                 if fallback:
                     decision, applied = router.availability_switch(
                         decision,
@@ -1071,7 +1075,7 @@ def register_routes(
                 except UpstreamFailure as retry_exc:
                     await upstream.aclose()
                     if remember_transport_failure is not None:
-                        remember_transport_failure(running_model)
+                        remember_transport_failure(running_model, wire="messages")
                     await record(
                         session_id,
                         model_requested,
@@ -1087,7 +1091,7 @@ def register_routes(
                     advance(session_id, model_requested, decision, model_requested)
                     return _upstream_failure_response()
                 if remember_limit is not None:
-                    remember_limit(running_model, upstream)
+                    remember_limit(running_model, upstream, wire="messages")
         else:
             first, chunks = b"", upstream.aiter_bytes()
         return TrackedStreamingResponse(
