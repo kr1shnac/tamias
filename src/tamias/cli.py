@@ -359,6 +359,12 @@ def _http_status(row: dict[str, Any]) -> int | None:
         return None
 
 
+def _failed_upstream(row: dict[str, Any]) -> bool:
+    """Whether the row records an upstream HTTP refusal (no generation ran)."""
+    code = _http_status(row)
+    return code is not None and code >= 400
+
+
 def _usage(row: dict[str, Any]) -> Usage:
     return Usage(
         input_tokens=_count(row, "input_tokens"),
@@ -611,6 +617,10 @@ def report(
             model_used is not None
             and model_requested is not None
             and model_used != model_requested
+            # An upstream refusal did not run a replacement model: its body may
+            # name a model (or none, leaving "unknown"), but no generation
+            # happened, so it is not a row the proxy rewrote.
+            and not _failed_upstream(row)
             # A meter-only row whose response never named a model proves no
             # model ran; it is not a rewrite with an unknown price.
             and model_used != "unknown"
