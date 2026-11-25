@@ -309,10 +309,12 @@ async def test_a_404_with_no_other_candidate_comes_back_as_a_404():
     assert len(recorder.requests) == 2, "one failover attempt, never a loop"
 
 
-async def test_the_learned_limit_is_remembered_for_the_next_request():
+async def test_a_limit_is_remembered_without_a_shadow_pre_switch():
     recorder = Recorder(fail={"openrouter.ai": 429})
     ledger = LimitLedger(":memory:")
     store = FakeStore()
+    # The default mode is shadow: a remembered limit is recorded, but it never
+    # pre-emptively rewrites the model before the upstream answers.
     app = build(recorder, store, limits=ledger)
 
     await post(app, MODEL_A)
@@ -321,10 +323,18 @@ async def test_the_learned_limit_is_remembered_for_the_next_request():
     before = len(recorder.requests)
     await post(app, MODEL_A)
 
-    # The retry already used NVIDIA once; the next request must not touch the
-    # limited provider at all.
+    # Shadow still asks the requested provider first; only the refusal that
+    # follows can move the request to NVIDIA.  The swap that lands in the log
+    # is an availability failover, not the pre-flight decision the incident
+    # used to apply in shadow mode.
     later = recorder.requests[before:]
-    assert [request.url.host for request in later] == ["integrate.api.nvidia.com"]
+    assert [request.url.host for request in later] == [
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+    ]
+    assert json.loads(later[0].content)["model"] == MODEL_A
+    assert store.last["model_requested"] == MODEL_A
+    assert store.last["decision"].availability is True
 
 
 async def test_the_limits_endpoint_reports_providers_and_cooldowns_without_secrets():
