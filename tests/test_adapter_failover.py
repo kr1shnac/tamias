@@ -16,6 +16,7 @@ import json
 from typing import Any
 
 import httpx
+import pytest
 
 from tamias import proxy
 from tamias.limits import LimitLedger
@@ -495,6 +496,151 @@ async def test_a_responses_404_is_remembered_as_a_missing_wire():
     assert "Responses" in message
     assert "/v1/chat/completions" in message
     assert store.last["status"] == "404"
+
+
+def registry_on_openrouter() -> Registry:
+    """Two ids served by the same provider, so their 404s share a wire."""
+    return Registry(
+        {
+            MODEL_A: ModelInfo(
+                id=MODEL_A,
+                provider="openrouter",
+                context_window=1_000_000,
+                tools=True,
+                quality=60.0,
+            ),
+            MODEL_B: ModelInfo(
+                id=MODEL_B,
+                provider="openrouter",
+                context_window=128_000,
+                tools=True,
+                quality=60.0,
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "wire"),
+    [
+        (b"", "messages"),
+        (b"<html>not found</html>", "messages"),
+        (b'{"error": {"message": "no route here"}}', "messages"),
+        (b"", "responses"),
+    ],
+    ids=["empty", "not-json", "json-without-model", "responses-empty"],
+)
+async def test_a_route_level_404_condemns_the_wire(body, wire):
+    """A body that describes no model is the endpoint saying it is absent."""
+    ledger = LimitLedger(":memory:")
+    app = build(Recorder(), FakeStore(), limits=ledger)
+
+    await app.state.remember_limit(
+        MODEL_A, httpx.Response(404, content=body), wire=wire
+    )
+
+    assert ledger.wire_unsupported("openrouter", wire)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"error": {"message": "model deepseek/deepseek-v4.1-flash not found"}}',
+        b'{"error": {"message": "no such model"}}',
+        b'{"error": {"message": "DEEPSEEK/DEEPSEEK-V4.1-FLASH is unavailable"}}',
+    ],
+    ids=["names-the-id", "names-model", "id-case-insensitive"],
+)
+async def test_a_model_level_404_cools_only_that_model(body):
+    """A body that names the model or models is about the id, not the route."""
+    ledger = LimitLedger(":memory:")
+    app = build(Recorder(), FakeStore(), limits=ledger)
+
+    await app.state.remember_limit(
+        MODEL_A, httpx.Response(404, content=body), wire="messages"
+    )
+
+    assert not ledger.wire_unsupported("openrouter", "messages")
+    assert ledger.is_limited("openrouter", MODEL_A, wire="messages")
+    assert not ledger.is_limited("openrouter", MODEL_A, wire="chat")
+
+
+async def test_two_model_level_404s_on_one_wire_condemn_it():
+    """Two different ids refused on one endpoint is proof the endpoint is gone."""
+    ledger = LimitLedger(":memory:")
+    app = build(
+        Recorder(),
+        FakeStore(),
+        limits=ledger,
+        capabilities=registry_on_openrouter(),
+    )
+    remember = app.state.remember_limit
+
+    await remember(
+        MODEL_A,
+        httpx.Response(404, json={"error": {"message": f"model {MODEL_A} unavailable"}}),
+        wire="messages",
+    )
+    assert not ledger.wire_unsupported("openrouter", "messages")
+
+    await remember(
+        MODEL_B,
+        httpx.Response(404, json={"error": {"message": f"model {MODEL_B} unavailable"}}),
+        wire="messages",
+    )
+    assert ledger.wire_unsupported("openrouter", "messages")
+
+
+async def test_a_repeated_404_for_one_model_does_not_condemn_the_wire():
+    ledger = LimitLedger(":memory:")
+    app = build(Recorder(), FakeStore(), limits=ledger)
+    remember = app.state.remember_limit
+    refusal = httpx.Response(
+        404, json={"error": {"message": f"model {MODEL_A} unavailable"}}
+    )
+
+    await remember(MODEL_A, refusal, wire="messages")
+    await remember(MODEL_A, refusal, wire="messages")
+
+    assert not ledger.wire_unsupported("openrouter", "messages")
+
+
+async def test_404s_on_different_wires_do_not_add_up():
+    ledger = LimitLedger(":memory:")
+    app = build(
+        Recorder(),
+        FakeStore(),
+        limits=ledger,
+        capabilities=registry_on_openrouter(),
+    )
+    remember = app.state.remember_limit
+
+    await remember(
+        MODEL_A,
+        httpx.Response(404, json={"error": {"message": f"model {MODEL_A} unavailable"}}),
+        wire="messages",
+    )
+    await remember(
+        MODEL_B,
+        httpx.Response(404, json={"error": {"message": f"model {MODEL_B} unavailable"}}),
+        wire="responses",
+    )
+
+    assert not ledger.wire_unsupported("openrouter", "messages")
+    assert not ledger.wire_unsupported("openrouter", "responses")
+
+
+async def test_a_chat_404_never_condemns_a_wire():
+    """The chat route has no separate endpoint to condemn; it stays model-level."""
+    ledger = LimitLedger(":memory:")
+    app = build(Recorder(), FakeStore(), limits=ledger)
+
+    await app.state.remember_limit(
+        MODEL_A, httpx.Response(404, content=b""), wire="chat"
+    )
+
+    assert not ledger.wire_unsupported("openrouter", "chat")
+    assert ledger.is_limited("openrouter", MODEL_A, wire="chat")
 
 
 async def test_a_messages_model_no_provider_serves_is_refused_not_relayed():

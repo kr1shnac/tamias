@@ -20,6 +20,7 @@ from tamias.limits import (
     QUOTA_TTL_SECONDS,
     RETRYABLE_STATUSES,
     UNAVAILABLE_SECONDS,
+    WIRE_404_WINDOW_SECONDS,
     LimitLedger,
     Quota,
     parse_retry_after,
@@ -179,6 +180,29 @@ def test_a_missing_wire_is_remembered_per_provider_and_expires():
     assert not ledger.wire_unsupported(
         "nvidia", "messages", now=NOW + UNAVAILABLE_SECONDS + 1
     )
+
+
+def test_only_distinct_models_inside_the_window_count_as_a_missing_wire():
+    """One model asked twice is still one model; the window is one hour."""
+    ledger = LimitLedger(":memory:")
+    ledger.record("nvidia", "one", 404, wire="messages", now=NOW)
+    assert ledger.recent_404_models("nvidia", "messages", now=NOW + 1) == ("one",)
+
+    ledger.record("nvidia", "one", 404, wire="messages", now=NOW + 100)
+    assert ledger.recent_404_models("nvidia", "messages", now=NOW + 200) == ("one",)
+
+    ledger.record("nvidia", "two", 404, wire="messages", now=NOW + 200)
+    assert ledger.recent_404_models("nvidia", "messages", now=NOW + 300) == (
+        "one",
+        "two",
+    )
+    assert ledger.recent_404_models("nvidia", "chat", now=NOW + 300) == ()
+    assert ledger.recent_404_models("openrouter", "messages", now=NOW + 300) == ()
+
+    # ``one`` is now older than the window, so only ``two`` remains evidence.
+    assert ledger.recent_404_models(
+        "nvidia", "messages", now=NOW + WIRE_404_WINDOW_SECONDS + 101
+    ) == ("two",)
 
 
 def test_clearing_a_provider_also_forgets_its_missing_wires():

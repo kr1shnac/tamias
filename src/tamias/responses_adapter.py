@@ -523,7 +523,7 @@ def register_routes(
                 )
                 return _upstream_failure_response()
             if remember_limit is not None:
-                remember_limit(model_requested, upstream, wire="responses")
+                await remember_limit(model_requested, upstream, wire="responses")
             try:
                 payload: Any = upstream.json()
             except ValueError:
@@ -563,7 +563,7 @@ def register_routes(
             )
             return _upstream_failure_response()
         if remember_limit is not None:
-            remember_limit(model_requested, upstream, wire="responses")
+            await remember_limit(model_requested, upstream, wire="responses")
         if upstream.status_code < 400:
             try:
                 first, chunks = await first_chunk(upstream, first_chunk_timeout)

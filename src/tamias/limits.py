@@ -55,6 +55,11 @@ UNAVAILABLE_STATUSES = frozenset({404})
 #: provider restores is picked up the same day.
 UNAVAILABLE_SECONDS = 12 * 3600
 
+#: How far back a second model's 404 counts as evidence that the whole wire is
+#: missing.  One hour is long enough for a probe of two models, short enough
+#: that a stale miss does not condemn an endpoint the provider has since added.
+WIRE_404_WINDOW_SECONDS = 3600.0
+
 #: A pseudo-status for "the connection never produced a response" -- a refused
 #: connection, DNS failure or timeout.  Not an HTTP code, so it is kept outside
 #: :data:`RETRYABLE_STATUSES`; without it a provider that accepts a connection and
@@ -485,6 +490,30 @@ CREATE TABLE {_TABLE} (
                 (provider, wire),
             ).fetchone()
         return row is not None and float(row["until"]) > current
+
+    def recent_404_models(
+        self,
+        provider: str,
+        wire: str,
+        *,
+        now: float | None = None,
+    ) -> tuple[str, ...]:
+        """Distinct models that got a 404 on this provider and wire recently.
+
+        The cooldown row itself is the evidence: a model-level 404 is remembered
+        for twelve hours, and its ``updated`` timestamp says when the refusal
+        was seen.  Two different models inside the window mean the endpoint is
+        missing, not that both ids retired together.
+        """
+        current = time.time() if now is None else now
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT DISTINCT model FROM {_TABLE} "
+                "WHERE provider = ? AND wire = ? AND status = 404 AND updated >= ? "
+                "ORDER BY model",
+                (provider, wire, current - WIRE_404_WINDOW_SECONDS),
+            ).fetchall()
+        return tuple(str(row["model"]) for row in rows)
 
     def record(
         self,

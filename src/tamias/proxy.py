@@ -377,6 +377,26 @@ def _named_model(model: object) -> str | None:
     return None
 
 
+def _route_level_404(response: httpx.Response, model: str) -> bool:
+    """Whether a 404 body describes the route rather than one model.
+
+    An empty body, a non-JSON body, or JSON that mentions neither the requested
+    id nor the word "model" is the endpoint saying it does not exist.  A body
+    that names the id (or models in general) is a model-level refusal: the
+    endpoint is there, this id is not served on it.
+    """
+    raw = response.content
+    if not raw.strip():
+        return True
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return True
+    text = json.dumps(payload, ensure_ascii=False).lower()
+    model_mentioned = bool(model) and model.lower() in text
+    return not model_mentioned and "model" not in text
+
+
 def _bad_request(message: str) -> JSONResponse:
     return JSONResponse(
         {"error": {"message": message, "type": "invalid_request_error"}}, status_code=400
@@ -1890,7 +1910,7 @@ def create_app(
             return provider
         return None
 
-    def remember_limit(
+    async def remember_limit(
         model: str, response: httpx.Response, *, wire: str = "chat"
     ) -> None:
         """Record a refusal so the next request on this wire routes around it."""
@@ -1903,10 +1923,13 @@ def create_app(
             limit_ledger.record_quota(limits_mod.quota_from_headers(provider, response.headers))
             return
         if response.status_code == 404 and wire != "chat":
-            # A missing adapter endpoint is a fact about the provider, not one
-            # model: every model there will answer the same way.  Remember it
-            # so later requests can be refused before they are forwarded.
-            limit_ledger.remember_wire_unsupported(provider, wire)
+            # Read the body before deciding whether the endpoint or the model
+            # is missing.  A 404 is still a refusal even when it is model-level.
+            await response.aread()
+            if _route_level_404(response, model):
+                # A missing adapter endpoint is a fact about the provider, not
+                # one model: every model there will answer the same way.
+                limit_ledger.remember_wire_unsupported(provider, wire)
         retry_after = limits_mod.parse_retry_after(response.headers.get("retry-after"))
         if retry_after is None:
             retry_after = _numeric_retry_after(response.headers)
@@ -1926,6 +1949,12 @@ def create_app(
                 int(limited.remaining()),
                 limited.strikes,
             )
+        if response.status_code == 404 and wire != "chat":
+            # Two different models refused on the same endpoint is the other
+            # proof that the wire itself is missing, even when each body reads
+            # as model-level.
+            if len(limit_ledger.recent_404_models(provider, wire)) >= 2:
+                limit_ledger.remember_wire_unsupported(provider, wire)
 
     @app.post(CHAT_PATH)
     async def chat_completions(request: Request) -> Response:
@@ -2055,7 +2084,7 @@ def create_app(
             # that passed all three gates is safe and saves the turn.  A 404
             # counts too: it says this provider does not serve the model, which
             # is exactly the kind of refusal another candidate can absorb.
-            remember_limit(running_model, upstream)
+            await remember_limit(running_model, upstream)
             # A pin is a statement about the step: the caller keeps the model
             # even when the provider refuses it, so the refusal is returned
             # unchanged instead of being papered over with another model.
@@ -2105,7 +2134,7 @@ def create_app(
                         )
                         advance(session_id, model_requested, decision, model_requested)
                         return _upstream_failure_response()
-                    remember_limit(running_model, upstream)
+                    await remember_limit(running_model, upstream)
             payload: Any = None
             try:
                 payload = upstream.json()
@@ -2167,7 +2196,7 @@ def create_app(
         # The status is known before a byte is relayed, so a refusal can still be
         # retried on another gated model without the client seeing a truncated
         # stream.
-        remember_limit(running_model, upstream)
+        await remember_limit(running_model, upstream)
         if not pinned and limits_mod.retryable(upstream.status_code):
             fallback = retry_target(body, running_model)
             if fallback:
@@ -2208,7 +2237,7 @@ def create_app(
                     )
                     advance(session_id, model_requested, decision, model_requested)
                     return _upstream_failure_response()
-                remember_limit(running_model, upstream)
+                await remember_limit(running_model, upstream)
 
         # A provider can accept the request and then go silent before its first
         # body byte.  No byte has reached the caller, so that is still a setup
@@ -2301,7 +2330,7 @@ def create_app(
                     )
                     advance(session_id, model_requested, decision, model_requested)
                     return _upstream_failure_response()
-                remember_limit(running_model, upstream)
+                await remember_limit(running_model, upstream)
         else:
             first, chunks = b"", upstream.aiter_bytes()
         return TrackedStreamingResponse(
