@@ -554,7 +554,7 @@ def register_routes(
                 routing,
                 **(context(body, model, "messages") if context is not None else {}),
             )
-            if router_mode != "active" and not decision.availability:
+            if router_mode != "active":
                 decision = replace(decision, persisted_only=True)
         logger.info(
             "session=%s prior_requests=%d model=%s mode=%s decision=%s target=%s reason=%s",
@@ -824,7 +824,7 @@ def register_routes(
         routed_model = router.applied_target(
             decision,
             requested=model_requested,
-            enabled=router_mode == "active" or decision.availability,
+            enabled=router_mode == "active",
             allowed=None if allowed_models is None else allowed_models(request),
         )
         if authorize is not None:

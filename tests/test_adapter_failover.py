@@ -353,7 +353,12 @@ async def test_a_messages_stream_is_retried_before_the_first_byte():
     assert store.last["model_used"] == MODEL_B
 
 
-async def test_a_messages_limit_is_remembered_for_the_next_request():
+async def test_a_messages_limit_is_remembered_without_a_shadow_pre_switch():
+    """Shadow records the cooldown but still tries the requested model first.
+
+    A pre-flight rewrite is a routing decision, and shadow applies none.  The
+    provider refusal still fails over, so the retry reaches the same successor.
+    """
     recorder = Recorder(fail={"openrouter.ai": 429})
     ledger = LimitLedger(":memory:")
     app = build(recorder, FakeStore(), limits=ledger)
@@ -365,7 +370,10 @@ async def test_a_messages_limit_is_remembered_for_the_next_request():
     await post(app, "/v1/messages", message_body(MODEL_A))
 
     later = recorder.requests[before:]
-    assert [request.url.host for request in later] == ["integrate.api.nvidia.com"]
+    assert [request.url.host for request in later] == [
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+    ]
 
 
 async def test_a_messages_404_is_learned_as_unavailable_not_as_a_rate_limit():

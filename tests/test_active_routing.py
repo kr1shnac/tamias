@@ -649,6 +649,39 @@ async def test_shadow_mode_still_forwards_the_requested_model(
     assert store.last["model_used"] == STRONG
 
 
+async def test_shadow_mode_keeps_a_cooling_model_instead_of_substituting(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A pre-flight cooldown is a routing decision, and shadow applies none.
+
+    The incident: a Messages 404 cooled the model on chat, and shadow then
+    silently answered chat on the cheap model.  Shadow records the availability
+    switch; it must not act on it.
+    """
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        mode="shadow",
+        capabilities=registry(
+            cheap_with_tools(quality=50.0), strong_with_tools(quality=50.0)
+        ),
+        limits=ledger,
+    )
+
+    response = await post(app, body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG]
+    assert store.last["model_requested"] == STRONG
+    assert store.last["model_used"] == STRONG
+    assert store.last["decision"].action == "SWITCH"
+    assert "requested model limited" in store.last["decision"].reason
+    assert store.last["decision"].persisted_only is True
+
+
 async def test_a_switch_the_callers_key_forbids_is_suppressed_not_refused(
     upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
 ) -> None:

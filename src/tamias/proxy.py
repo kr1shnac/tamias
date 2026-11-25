@@ -1250,10 +1250,11 @@ def create_app(
                 qualities=qualities,
                 costs=costs,
             )
-        if router_mode != "active" and not decision.availability:
-            # Every non-active branch marks its decision: the escalation and the
-            # pin are recorded decisions too, and a consumer reading the log must
-            # not be able to tell them apart from one that was acted on.
+        if router_mode != "active":
+            # Every non-active branch marks its decision: the escalation, the
+            # pin and a pre-flight availability switch are recorded decisions
+            # too, and a consumer reading the log must not mistake them for one
+            # that was acted on.
             decision = replace(decision, persisted_only=True)
         # The switch index is deliberately *not* set here.  A decision is a
         # want; whether it was applied is only known once the response says
@@ -1974,7 +1975,7 @@ def create_app(
         routed_model = router.applied_target(
             decision,
             requested=model_requested,
-            enabled=router_mode == "active" or decision.availability,
+            enabled=router_mode == "active",
             allowed=allowed_models_for(request),
         )
         denied = await authorize(request, model_requested, raw, effective=routed_model)

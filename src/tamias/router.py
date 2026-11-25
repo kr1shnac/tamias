@@ -635,7 +635,13 @@ def availability_switch(
     when the refusal stands.  Suppressing the switch rather than applying and
     then refusing it is deliberate: the caller gets the provider's own answer.
     """
-    decision = replace(previous, action="SWITCH", target_model=target, reason=reason)
+    decision = replace(
+        previous,
+        action="SWITCH",
+        target_model=target,
+        reason=reason,
+        persisted_only=False,
+    )
     applied = applied_target(
         decision,
         requested=requested,
