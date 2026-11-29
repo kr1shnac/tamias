@@ -22,7 +22,7 @@ Every command runs as `tamias <command>`. `tamias --help` lists them:
 | `doctor` | Check local tamias readiness. |
 | `prune` | Delete old rows from the request log. |
 | `limits` | List or clear remembered provider cooldowns. |
-| `admin` | Manage company keys and signed project manifests. |
+| `admin` | Manage company keys, signed project manifests and strict budget recovery. |
 | `prices fetch` | Fetch an OpenRouter model price sheet. |
 | `prices set` | Write one model's rates into the hand-written overlay beside a sheet. |
 | `prices zen` | Fetch OpenCode Zen's model list and write a sheet that prices its free models at $0 (paid models stay UNKNOWN). |
@@ -39,11 +39,12 @@ missing default file is not an error; a file named explicitly with `--config`
 must exist. Secrets (auth tokens) are deliberately **not** read from the file —
 keep them in the environment.
 
-The file accepts these keys: `upstream`, `provider`, `prices`, `db`,
-`router_mode`, `cheap_model`, `strong_model`, `effort_style`, `effort_mode`,
-`host`, `port`, `min_gap`, `inject_usage`. An unknown key is a startup error.
-`provider` selects a preset upstream (`ollama`, `openai`, `openrouter`); a named
-`--upstream` overrides it.
+The file accepts these keys: `upstream`, `provider`, `providers`, `prices`,
+`db`, `router_mode`, `cheap_model`, `strong_model`, `effort_style`,
+`effort_mode`, `host`, `port`, `min_gap`, `inject_usage`. An unknown key is a
+startup error. `provider` selects a preset upstream (`ollama`, `openai`,
+`opencode`, `openrouter`); a named `--upstream` overrides it. `providers` points
+at the multi-provider catalogue described in [`PROVIDERS.md`](PROVIDERS.md).
 
 ```sh
 tamias config path        # which file would be read
@@ -87,7 +88,10 @@ the schema.
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--upstream URL` | `$TAMIAS_UPSTREAM` or the `--provider` preset | Base URL of the OpenAI-compatible upstream, **without** `/v1/chat/completions`. |
-| `--provider {ollama,openai,openrouter}` | — | Named upstream preset, used when `--upstream` is not set. |
+| `--provider {ollama,openai,opencode,openrouter}` | — | Named upstream preset, used when `--upstream` is not set. |
+| `--providers PATH` | `~/.tamias/providers.toml` when present | Multi-provider catalogue; each entry names a base URL and where its credential comes from. |
+| `--no-discover` | off | Do not read each provider's `/v1/models` at start-up; use the registry exactly as written. |
+| `--limits PATH` | `limits.db` beside the log | SQLite file remembering provider cooldowns. |
 | `--prices PATH` | resolved (see above) | Path to the TOML price sheet. |
 | `--db PATH` | `requests.db` | Path to the sqlite request log. |
 | `--port PORT` | `8000` | Port to listen on. |
@@ -100,6 +104,7 @@ the schema.
 | `--cheap-model MODEL[,MODEL...]` | — | Model a SWITCH would move mechanical work to, or a comma-separated pool. Each session keeps one member; different sessions spread across the pool. `active` validates every member. |
 | `--strong-model MODEL` | — | Model the agent is expected to start on. |
 | `--min-gap N` | `3` | Requests that must pass after the last switch before switching again. It limits *switches*, not holds: a session already on the chosen target keeps it. |
+| `--allow-below-floor` | off | Permit a failover or substitution below the requested model's quality floor when nothing at or above it is available. Without it the request stays on the caller's model or returns the upstream error. |
 | `--misroute-penalty` | off | When a session has been downgraded and the *next* turn fails a tool, hold **that session** on the model the caller named for `--misroute-turns` requests. The scope is one conversation, because tamias cannot see the counterfactual — it did not also run the strong model — so one bad turn must never suppress a model for everybody. Every escalation is logged as a `STAY` whose reason names it, so `tamias report` shows the policy's effect. Counters are per-process and reset on restart, like the session table. |
 | `--misroute-turns N` | `5` | How many requests a misroute escalation holds the strong model for. |
 | `--effort-mode {off,meter,apply}` | `off` | Scope of the effort axis: `off` computes nothing, `meter` records the effort the policy would use, `apply` also sends it (only for a model `--registry` vouches for). |
@@ -109,10 +114,14 @@ the schema.
 | `--request-usage-cost` | off | Ask OpenRouter to include usage and provider-reported cost. |
 | `--request-ceiling-usd USD` | `0.25` | USD reserved for one request before it is forwarded. |
 | `--keys-db PATH` | off | Enable company-key authentication from this SQLite key store. |
+| `--strict-budget` | off | Use the deterministic BudgetGuard contract: computed per-request ceilings, exact reservation identity on settlement, no TTL release of uncertain holds, and no unreserved retry/failover attempts. Use one budget database per mode; see [`BUDGET.md`](BUDGET.md#strict-budget-mode-budgetguard). |
+| `--strict-budget-input-tokens N` | — | Administrator-declared upper bound on input tokens for every request admitted by `--strict-budget`. Without a declared input bound and a protocol-valid output bound, a billable request is refused before forwarding. Raw request bytes are never used as a token bound. |
 | `--auth-token TOKEN` | `$TAMIAS_AUTH_TOKEN` | Bearer token clients must send. Prefer the environment over argv. |
 | `--tls-cert PATH` / `--tls-key PATH` | — | Serve HTTPS instead of HTTP. |
 | `--max-body-bytes N` | `10485760` | Reject larger request bodies with 413 (`0` disables). |
 | `--max-concurrency N` | `64` | Limit concurrent in-flight requests (`0` disables). |
+| `--first-chunk-timeout SECONDS` | `60` | How long a streamed upstream may take to produce its first body byte before the request fails over. |
+| `--stream-idle-timeout SECONDS` | `120` | Longest silence allowed between streamed upstream chunks before the stream ends with a timeout. |
 | `--manifest PATH` | off | Signed policy manifest (JSON) verified at startup and served at `GET /policy`. |
 | `--manifest-key KEY` | — | Pin the manifest to this Ed25519 public key. |
 | `--verbose` | off | Log every proxy event. |
@@ -125,6 +134,20 @@ sessions across members; on a refusal (`429`, `404`, `5xx`, transport failure)
 the request is retried once on the next member that passed the same gates. See
 [`ROUTING.md`](ROUTING.md#the-cheap-model-pool).
 
+For strict budgeting, use a dedicated key database and declare the input bound
+at startup:
+
+```sh
+tamias serve --keys-db keys.db --strict-budget --strict-budget-input-tokens 8192
+```
+
+Each money-limited request also needs a protocol-valid `max_tokens`; without one
+it is refused before forwarding. The computed admission invariant is
+`settlings + outstanding reserved ceilings <= configured budget`. Provider-reported
+billing is recorded beside the computed charge for reconciliation only; it is
+not settlement input. See [`BUDGET.md`](BUDGET.md#strict-budget-mode-budgetguard)
+for the full contract, conditional assumptions and older-database upgrade steps.
+
 ## `tamias run` flags
 
 `tamias run [FLAGS] -- COMMAND` starts a short-lived proxy, runs `COMMAND` with
@@ -132,9 +155,10 @@ the request is retried once on the next member that passed the same gates. See
 for that run. It takes the **same routing flags as `serve`**, with the same
 meanings and the same precedence (CLI flag > config file > built-in default):
 
-`--router-mode`, `--min-gap`, `--cheap-model`, `--strong-model`, `--registry`,
-`--router-config`, `--effort-mode`, `--keys-db`, `--request-ceiling-usd`,
-`--prices`, `--db`, `--upstream`, `--provider`.
+`--router-mode`, `--min-gap`, `--allow-below-floor`, `--cheap-model`,
+`--strong-model`, `--registry`, `--router-config`, `--effort-mode`, `--keys-db`,
+`--request-ceiling-usd`, `--prices`, `--db`, `--upstream`, `--provider`,
+`--project`.
 
 `--mode` is a **deprecated alias** for `--router-mode`, kept so existing
 `tamias run --mode active` invocations keep working. It prints a deprecation
@@ -250,11 +274,18 @@ and `/tamias` opens the
 pop-up while `/tamias-report` runs the report.
 
 The bundled copy ships no `node_modules`, and OpenCode resolves a plugin's
-imports beside its directory, so `setup` stages the bundle at `~/.tamias/plugin`
-and runs `bun install` there before registering it. Bun must be on `PATH`;
-otherwise setup prints how to install it and registers nothing. An explicit
-`--plugin` directory is honoured even without its peers, with a warning naming
-the `bun install` that fixes it.
+imports beside its directory, so `setup` validates every required bundled file
+(including `bun.lock` as a regular file and `src` as a directory), stages the
+bundle beside `~/.tamias/plugin`, and runs `bun install --frozen-lockfile` there
+using the lockfile shipped in the wheel. The lockfile pins peer versions
+(including `solid-js` 1.9.18). Activation happens only after Bun succeeds; an
+incomplete bundle or failed install leaves an earlier working plugin in place.
+Activation uses two renames and is **not** strictly atomic: ownership of the
+original is tracked so a failure before the original is moved never deletes it,
+and a failed restore reports the backup location instead of deleting either
+copy. Bun must be on `PATH`; otherwise setup prints how to install it and
+registers nothing. An explicit `--plugin` directory is honoured even without its
+peers, with a warning naming the `bun install` that fixes it.
 
 OpenCode's config is JSONC; rewriting it needs plain JSON, so `//` and `/* */`
 comments and trailing commas are dropped. When any comment was present the
@@ -407,6 +438,42 @@ forgets the whole ledger. Use it after fixing the cause — a rotated credential
 provider that has recovered — instead of waiting out the cooldown or deleting
 the database by hand. The gateway also publishes the same view at `GET /limits`
 (authenticated, like every other admin read).
+
+## `tamias admin budget`
+
+```text
+tamias admin budget holds [--keys-db PATH] [--key KEY_ID]
+tamias admin budget status --keys-db PATH --key KEY_ID
+tamias admin budget resolve --keys-db PATH --key KEY_ID --reservation-id ID \
+                            --usd USD --reason TEXT [--dry-run | --yes]
+tamias admin budget clear-overshoot --keys-db PATH --key KEY_ID --reason TEXT \
+                                    [--dry-run | --yes]
+```
+
+Strict recovery commands read and write the **key store** named by `--keys-db`,
+not the request log passed to `serve --db`. They refuse a database that is not
+already marked strict; they never open a legacy ledger as strict or create a
+second mode marker.
+
+- `holds` lists every outstanding reservation, or only `--key`'s, with its id,
+  model, exact ceiling and creation time. It is the first migration step.
+- `status` prints the key's reconciled settled amount, reserved amount, total
+  exposure, event and hold counts, unknown/overshoot counts, lockout state and
+  (when the key carries a USD budget) whether the invariant holds.
+- `resolve` settles one exact hold. It prints the hold's ceiling and the
+  proposed charge before writing, and requires `--reason`: use `--usd 0` only
+  with proof the request was not billable, otherwise charge at least the
+  ceiling. The reason is stored in `settlement_source` after the
+  `administrative_resolution` prefix.
+- `clear-overshoot` records an attributable release of an overshoot lockout; the
+  reason is stored as `overshoot_override: <reason>`. It is a no-op when no
+  lockout is active.
+
+`--reason` must be non-empty. Destructive commands prompt for `yes` unless
+`--yes` is given. `--dry-run` prints the exact hold and proposed write and makes
+no writes; `--dry-run` and `--yes` are mutually exclusive. Time never performs
+any of these actions: an uncertain strict hold survives restarts until it is
+resolved here.
 
 ## `tamias doctor`
 

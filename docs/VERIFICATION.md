@@ -660,14 +660,15 @@ is `0.1.0a3`.
 | Supply chain | CI-gated | `pip-audit --strict`, CycloneDX SBOM artifact, `pip-licenses` report with a copyleft denylist |
 | Benchmark | Implemented | `scripts/benchmark_overhead.py`, offline, no socket |
 | Savings measurement | One small live measurement | A paid two-arm A/B ran on 2026-11-09 against OpenRouter under a `$0.50` ceiling and measured **$0.000038** from the provider's own ledger for a 2-request task (off `$0.000061`, active `$0.000024`; the computed figures were `$0.000052` and `$0.000019`). That is the provider's record rather than arithmetic, but it is one task at the ledger's floor, so it is evidence that the pipeline measures -- not a claim about running cost. The pop-up's and `report`'s figures remain list-price estimates |
-| Platform coverage | CI-gated | Linux (Python 3.11–3.14) is the full gate and passes here (1217 tests); macOS and Windows run the same suite on Python 3.12 in CI. Windows/macOS runs have not been executed on this machine: no result is claimed for them yet |
+| Platform coverage | CI-gated | Linux (Python 3.11–3.14) is the full gate and passes here (1583 tests); macOS and Windows run the same suite on Python 3.12 in CI. Windows/macOS runs have not been executed on this machine: no result is claimed for them yet |
 | Live provider behavior | Partly verified | CI uses offline/injected transports only. Live runs: OpenRouter + NVIDIA on 2026-10-04 and 2026-11-04, direct NVIDIA capabilities and a 200 request on 2026-11-06, OpenCode Zen on 2026-10-30 (routing only; it answered 429 without a key), and the paid A/B on 2026-11-09 |
 | Package build | CI-gated | Build, `twine check`, and a fresh-venv wheel smoke run in GitHub Actions; the wheel carries `tamias/plugin` and CI fails if it does not |
 | Publish | Verified | `v1.0.2` published through Trusted Publishing (OIDC) on 2026-11-08. The PyPI wheel and sdist are byte-identical to the local build (matching SHA-256), and a clean Python 3.14 venv installed the wheel and ran `tamias 1.0.2`; `0.1.0a8` was the prior artifact |
 
 The `v1.0.2` CI run failed only in the plugin job: `scripts/verify.ts` created
-its fixture under a hardcoded `/tmp/opencode`, which does not exist on a fresh
-runner. The harness now uses `os.tmpdir()`; all 52 plugin checks pass locally.
+its fixture under a hardcoded temporary checkout path, which did not exist on a
+fresh runner. The harness now uses `os.tmpdir()`; all 56 plugin checks passed for
+the accepted release-candidate run.
 That change is test infrastructure only and is not part of the published
 artifacts.
 

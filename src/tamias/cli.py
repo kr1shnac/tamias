@@ -27,6 +27,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -86,7 +87,7 @@ from tamias.providers import (
 from tamias.registry import Registry, default_registry_path, load_registry
 from tamias.router import EASY_TOOLS, RouterConfig
 from tamias.router_config import load_router_config
-from tamias.store import Store
+from tamias.store import Store, _positive_retention
 from tamias.types import Usage
 from tamias.upstream import (
     DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS,
@@ -139,6 +140,16 @@ DOCTOR_DB_SIZE_WARN_MB = 500
 # so no server silently starts demanding keys.
 DEFAULT_KEYS_DB = "keys.db"
 KEYS_DB_ENV = "TAMIAS_KEYS_DB"
+
+
+class AuthConfigError(ConfigError):
+    """An explicitly configured authentication source is unusable.
+
+    A missing, unreadable or empty token file is a configuration mistake, not
+    a request to run anonymously: callers must fail closed instead of dropping
+    the token and continuing unauthenticated.
+    """
+
 
 # store.Store owns the schema; these are the columns the report reads, with a
 # little tolerance for a renamed table or column.
@@ -1009,6 +1020,8 @@ def build_serve_app(
     max_body_bytes: int | None = None,
     max_concurrency: int | None = None,
     request_ceiling_usd: object = None,
+    strict_budget: bool = False,
+    strict_budget_input_tokens: int | None = None,
     manifest: dict[str, Any] | None = None,
     manifest_key: object = None,
     trusted_hosts: object = None,
@@ -1057,6 +1070,8 @@ def build_serve_app(
         max_body_bytes=max_body_bytes,
         max_concurrency=max_concurrency,
         request_ceiling_usd=request_ceiling_usd,
+        strict_budget=strict_budget,
+        strict_budget_input_upper_tokens=strict_budget_input_tokens,
         manifest=manifest,
         manifest_key=manifest_key,
         trusted_hosts=trusted_hosts,
@@ -1094,9 +1109,10 @@ def resolve_auth_token(args: argparse.Namespace) -> str | None:
     Precedence is ``--auth-token`` > ``$TAMIAS_AUTH_TOKEN`` >
     ``$TAMIAS_AUTH_TOKEN_FILE``.  The file form exists because a token on argv
     is visible in ``ps``, shell history and CI logs; pointing at a ``chmod 600``
-    file keeps it out of all three.  The file's trailing newline is stripped;
-    an empty or unreadable file is treated as no token so the caller still gets
-    the honest "no authentication" refusal rather than a silent empty secret.
+    file keeps it out of all three.  The file's trailing newline is stripped.
+    Once selected as the token source, an unusable file is a configuration
+    error: silently returning ``None`` here would turn an operator's explicit
+    authentication setting into an unauthenticated server.
     """
     token = args.auth_token or os.environ.get(AUTH_TOKEN_ENV)
     if token:
@@ -1104,16 +1120,25 @@ def resolve_auth_token(args: argparse.Namespace) -> str | None:
     path = os.environ.get(AUTH_TOKEN_FILE_ENV)
     if not path:
         return None
+    source = Path(path)
+    if source.is_dir():
+        raise AuthConfigError(f"${AUTH_TOKEN_FILE_ENV} ({path}) is a directory")
     try:
-        content = Path(path).read_text(encoding="utf-8")
+        content = source.read_text(encoding="utf-8")
     except OSError as exc:
-        print(
-            f"tamias: could not read ${AUTH_TOKEN_FILE_ENV} ({path}): {exc}",
-            file=sys.stderr,
-        )
-        return None
+        raise AuthConfigError(
+            f"could not read ${AUTH_TOKEN_FILE_ENV} ({path}): {exc}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise AuthConfigError(
+            f"${AUTH_TOKEN_FILE_ENV} ({path}) is not valid UTF-8"
+        ) from exc
     token = content.strip()
-    return token or None
+    if not token:
+        raise AuthConfigError(
+            f"${AUTH_TOKEN_FILE_ENV} ({path}) is empty or whitespace-only"
+        )
+    return token
 
 
 def _resolve_upstream(args: argparse.Namespace, cfg: Config) -> str | None:
@@ -1220,8 +1245,249 @@ def _fmt_ceiling(value: object) -> str:
     return f"${DEFAULT_REQUEST_CEILING_USD if parsed is None else parsed}"
 
 
+def _budget_mode(store: KeyStore) -> bool | None:
+    """Read the ledger's recorded mode without opening a conflicting ledger.
+
+    Constructing a :class:`BudgetLedger` writes the mode marker when it is
+    absent and refuses a flag that disagrees with it.  Recovery commands must
+    therefore inspect the marker first and refuse a database that is not strict
+    instead of silently reclassifying it.
+    """
+    from tamias.budget import MODE_TABLE
+
+    tables = {
+        str(row[0])
+        for row in store._conn.execute(  # noqa: SLF001 - CLI owns this store
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if MODE_TABLE not in tables:
+        return None
+    row = store._conn.execute(f"SELECT strict FROM {MODE_TABLE} WHERE id = 1").fetchone()
+    return None if row is None else bool(row[0])
+
+
+def _money_from_micros(value: int) -> str:
+    from tamias.budget import from_micros
+
+    return f"${from_micros(int(value))}"
+
+
+def _strict_hold_rows(store: KeyStore, key_id: str | None) -> list[sqlite3.Row]:
+    from tamias.budget import RESERVATION_TABLE
+
+    sql = (
+        f"SELECT reservation_id, key_id, model, ceiling_micros, token_estimate, "
+        f"created_at FROM {RESERVATION_TABLE}"
+    )
+    args: list[object] = []
+    if key_id is not None:
+        sql += " WHERE key_id = ?"
+        args.append(key_id)
+    sql += " ORDER BY reservation_id"
+    return list(store._conn.execute(sql, args))  # noqa: SLF001 - CLI owns this store
+
+
+def _strict_hold_row(store: KeyStore, key_id: str, reservation_id: int) -> sqlite3.Row | None:
+    from tamias.budget import RESERVATION_TABLE
+
+    return store._conn.execute(  # noqa: SLF001 - CLI owns this store
+        f"SELECT reservation_id, key_id, model, ceiling_micros, token_estimate, "
+        f"created_at FROM {RESERVATION_TABLE} "
+        "WHERE reservation_id = ? AND key_id = ?",
+        (reservation_id, key_id),
+    ).fetchone()
+
+
+def _overshoot_locked(store: KeyStore, key_id: str) -> bool:
+    """Read-only mirror of the ledger's lock test, for dry-run previews."""
+    from tamias.budget import EVENTS_TABLE
+
+    bad = store._conn.execute(  # noqa: SLF001 - CLI owns this store
+        f"SELECT MAX(rowid) FROM {EVENTS_TABLE} WHERE key_id = ? "
+        "AND usd_micros > ceiling_micros AND reservation_id IS NOT NULL "
+        "AND settlement_source NOT LIKE 'overshoot_override%'",
+        (key_id,),
+    ).fetchone()[0]
+    if bad is None:
+        return False
+    override = store._conn.execute(  # noqa: SLF001 - CLI owns this store
+        f"SELECT MAX(rowid) FROM {EVENTS_TABLE} WHERE key_id = ? "
+        "AND settlement_source LIKE 'overshoot_override%'",
+        (key_id,),
+    ).fetchone()[0]
+    return override is None or int(override) < int(bad)
+
+
+def _admin_budget_ledger(store: KeyStore) -> Any:
+    if _budget_mode(store) is not True:
+        raise ValueError(
+            "budget recovery needs a strict --keys-db ledger; the request log "
+            "passed with --db is not the budget database"
+        )
+    # The mode was checked above, so constructing the ledger cannot silently
+    # reclassify the database or create a second contract in it.
+    return store.budget(strict=True)
+
+
+def _admin_budget_confirm(args: argparse.Namespace) -> bool:
+    """Print the pending write, honour --dry-run, and require an explicit yes."""
+    if args.dry_run:
+        print("Dry run: no writes were made.")
+        return False
+    if args.yes:
+        return True
+    try:
+        answer = input("Type yes to continue: ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() != "yes":
+        print("tamias admin budget: aborted; no writes were made", file=sys.stderr)
+        return False
+    return True
+
+
+def admin_budget_command(args: argparse.Namespace) -> int:
+    """``tamias admin budget``: inspect and recover strict budget state."""
+    command = args.budget_command
+    store = KeyStore(args.keys_db)
+    try:
+        if _budget_mode(store) is not True:
+            print(
+                "tamias admin budget: --keys-db must point at a strict budget "
+                "database (the --db request log is not the budget ledger)",
+                file=sys.stderr,
+            )
+            return 1
+
+        if command == "holds":
+            rows = _strict_hold_rows(store, getattr(args, "key", None))
+            if not rows:
+                print("no strict holds")
+                return 0
+            print("reservation_id\tkey_id\tmodel\tceiling\tcreated_at")
+            for row in rows:
+                print(
+                    f"{row['reservation_id']}\t{row['key_id']}\t"
+                    f"{row['model'] or '-'}\t{_money_from_micros(row['ceiling_micros'])}\t"
+                    f"{row['created_at']}"
+                )
+            return 0
+
+        if command == "status":
+            key = store.get(args.key)
+            if key is None:
+                print(f"tamias admin budget: no key {args.key!r}", file=sys.stderr)
+                return 1
+            ledger = _admin_budget_ledger(store)
+            from tamias.budget import to_micros
+
+            budget_micros = None if key.budget_usd is None else to_micros(key.budget_usd)
+            status = ledger.reconcile(args.key, budget_micros=budget_micros)
+            print(f"key_id: {args.key}")
+            print("mode: strict")
+            for name in (
+                "settled_usd",
+                "reserved_usd",
+                "exposure_usd",
+            ):
+                source = name.removesuffix("_usd") + "_micros"
+                print(f"{name}: {_money_from_micros(status[source])}")
+            for name in (
+                "event_count",
+                "reservation_count",
+                "unknown_cost_events",
+                "overshoot_events",
+                "zero_ceiling_violations",
+                "overshoot_locked",
+                "invariant_holds",
+            ):
+                print(f"{name}: {status[name]}")
+            return 0
+
+        if command == "resolve":
+            reason = args.reason.strip()
+            if not reason:
+                print("tamias admin budget: --reason cannot be empty", file=sys.stderr)
+                return 1
+            from tamias.budget import parse_usd, to_micros
+
+            amount = parse_usd(args.usd)
+            if amount is None:
+                print(f"tamias admin budget: invalid --usd {args.usd!r}", file=sys.stderr)
+                return 1
+            row = _strict_hold_row(store, args.key, args.reservation_id)
+            if row is None:
+                print(
+                    f"tamias admin budget: no strict hold "
+                    f"{args.reservation_id} for {args.key}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                f"strict hold: reservation_id={row['reservation_id']} "
+                f"key_id={row['key_id']} model={row['model'] or '-'} "
+                f"ceiling={_money_from_micros(row['ceiling_micros'])} "
+                f"created_at={row['created_at']}"
+            )
+            print(
+                f"proposed charge: {_money_from_micros(to_micros(amount))} "
+                f"reason={reason}"
+            )
+            if not _admin_budget_confirm(args):
+                return 0 if args.dry_run else 1
+            ledger = _admin_budget_ledger(store)
+            try:
+                changed = ledger.resolve_uncertain(
+                    args.key,
+                    args.reservation_id,
+                    usd=amount,
+                    reason=reason,
+                )
+            except ValueError as exc:
+                print(f"tamias admin budget: {exc}", file=sys.stderr)
+                return 1
+            if not changed:
+                print(
+                    f"tamias admin budget: hold {args.reservation_id} disappeared "
+                    f"before resolution",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"resolved hold {args.reservation_id} for {args.key}")
+            return 0
+
+        if command == "clear-overshoot":
+            reason = args.reason.strip()
+            if not reason:
+                print("tamias admin budget: --reason cannot be empty", file=sys.stderr)
+                return 1
+            locked = _overshoot_locked(store, args.key)
+            print(f"overshoot_locked: {locked} key_id={args.key} reason={reason}")
+            print("proposed override: clear the overshoot lockout with that reason")
+            if not locked:
+                print("no active overshoot lockout; no write was made")
+                return 0
+            if not _admin_budget_confirm(args):
+                return 0 if args.dry_run else 1
+            ledger = _admin_budget_ledger(store)
+            try:
+                event_id = ledger.clear_overshoot_lockout(args.key, reason=reason)
+            except ValueError as exc:
+                print(f"tamias admin budget: {exc}", file=sys.stderr)
+                return 1
+            if not event_id:
+                print("no active overshoot lockout; no write was made")
+                return 0
+            print(f"cleared overshoot lockout for {args.key} (event {event_id})")
+            return 0
+    finally:
+        store.close()
+    return 2
+
+
 def admin_command(args: argparse.Namespace) -> int:
-    """``tamias admin key ...`` and ``tamias admin manifest ...``.
+    """``tamias admin key ...``, ``manifest ...`` and ``budget ...``.
 
     The key token is printed here and nowhere else: only its SHA-256 hash is
     stored, so no later command can recover it, and ``list`` never shows it.
@@ -1229,6 +1495,8 @@ def admin_command(args: argparse.Namespace) -> int:
     """
     if getattr(args, "admin_command", None) == "manifest":
         return manifest_command(args)
+    if getattr(args, "admin_command", None) == "budget":
+        return admin_budget_command(args)
     store = KeyStore(args.keys_db)
     try:
         if args.key_command == "issue":
@@ -1421,7 +1689,11 @@ def serve(args: argparse.Namespace) -> int:
     # Refuse a wider bind before any server-side work starts.  Authentication
     # is determined first so the refusal message is accurate: naming "no
     # authentication" when a token/keys *were* given would be a false message.
-    auth_token = resolve_auth_token(args)
+    try:
+        auth_token = resolve_auth_token(args)
+    except AuthConfigError as exc:
+        print(f"tamias serve: {exc}", file=sys.stderr)
+        return 2
     refused = refuse_non_loopback(
         "serve",
         args.host,
@@ -1565,6 +1837,8 @@ def serve(args: argparse.Namespace) -> int:
         max_body_bytes=max_body_bytes,
         max_concurrency=max_concurrency,
         request_ceiling_usd=args.request_ceiling_usd,
+        strict_budget=bool(getattr(args, "strict_budget", False)),
+        strict_budget_input_tokens=getattr(args, "strict_budget_input_tokens", None),
         manifest=manifest_doc,
         manifest_key=manifest_key,
         trusted_hosts=args.trusted_host,
@@ -1900,9 +2174,10 @@ PLUGIN_RUNTIME_PEER = "solid-js"
 #: ``TAMIAS_HOME`` is the same switch the plugin reads for its own paths.
 PLUGIN_ENV_HOME = "TAMIAS_HOME"
 
-#: Files copied from the bundled package into the install dir.  Everything the
-#: host needs at runtime: no harness, no lockfile, no node_modules.
-PLUGIN_INSTALL_FILES = ("tui.tsx", "package.json", "tsconfig.json", "src")
+#: Files copied from the bundled package into the install dir.  The lockfile is
+#: part of the product: Bun installs the pinned peer versions from it, rather
+#: than resolving a new, incompatible ``solid-js`` on the user's machine.
+PLUGIN_INSTALL_FILES = ("tui.tsx", "package.json", "tsconfig.json", "bun.lock", "src")
 
 #: A plugin helper may need the network; a developer's first install is slow,
 #: a hung one must not be.
@@ -1913,6 +2188,17 @@ def _bun_available() -> bool:
     return shutil.which("bun") is not None
 
 
+def _bundled_bun_prerequisite() -> str:
+    """The accurate reason a bundled plugin cannot be installed without Bun."""
+    return (
+        "the bundled OpenCode plugin needs Bun to install its runtime "
+        "dependencies (solid-js, @opentui/core, @opentui/solid), which the "
+        "host resolves next to the plugin directory. Install Bun "
+        "(https://bun.sh) and re-run this command, then re-run "
+        "`tamias opencode setup`"
+    )
+
+
 def _plugin_install_dir() -> Path:
     """Where ``setup`` stages the bundled plugin, under the data dir."""
     home = os.environ.get(PLUGIN_ENV_HOME)
@@ -1920,55 +2206,160 @@ def _plugin_install_dir() -> Path:
     return base / "plugin"
 
 
-def _install_bundled_plugin() -> tuple[Path | None, str | None]:
-    """Copy the bundled pop-up beside the data dir and install its peers.
+def _missing_plugin_sources(packaged: Path) -> list[str]:
+    """Every required source file the wheel or checkout failed to provide."""
+    return [name for name in PLUGIN_INSTALL_FILES if not (packaged / name).exists()]
 
-    Returns the ready directory, or ``None`` and why.  A failure is reported,
-    never papered over: registering a directory whose imports cannot resolve is
-    how a machine ends up with a permanent ``1 plugin failed`` toast.
+
+def _stage_bundled_plugin(packaged: Path, destination: Path) -> None:
+    for name in PLUGIN_INSTALL_FILES:
+        source = packaged / name
+        target = destination / name
+        if source.is_dir():
+            shutil.copytree(source, target)
+        else:
+            shutil.copy2(source, target)
+
+
+def _remove_install_path(path: Path) -> None:
+    if not path.exists():
+        return
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _install_bundled_plugin() -> tuple[Path | None, str | None]:
+    """Stage the pop-up, install pinned peers, then activate it.
+
+    The lockfile travels with the wheel and ``--frozen-lockfile`` makes Bun use
+    it instead of resolving a new ``solid-js`` major version.  Every required
+    source file is validated before an existing install is touched, and the new
+    tree is built in a temporary directory: a failed install leaves the previous
+    working plugin alone rather than registering a half-written one.
+
+    Activation uses two renames and is explicitly *not* claimed to be strictly
+    atomic.  An ownership flag records whether the original was moved aside, so
+    a failure before that point never deletes it.  If activation fails after
+    the original was moved, the code restores it, or reports the preserved
+    backup path when restoration also fails.
     """
     packaged = Path(__file__).resolve().parent / "plugin"
     if not _bun_available():
+        return None, _bundled_bun_prerequisite()
+    missing = _missing_plugin_sources(packaged)
+    if missing:
         return None, (
-            "the bundled OpenCode plugin needs Bun to install its runtime "
-            "dependencies (solid-js, @opentui/core, @opentui/solid), which the "
-            "host resolves next to the plugin directory. Install Bun "
-            "(https://bun.sh) and re-run this command, then re-run "
-            "`tamias opencode setup`"
+            "bundled plugin is incomplete; missing required files: "
+            + ", ".join(missing)
         )
+    if not (packaged / "bun.lock").is_file():
+        return None, "bundled plugin is incomplete; bun.lock must be a regular file"
+    if not (packaged / "src").is_dir():
+        return None, "bundled plugin is incomplete; src must be a directory"
+
     target = _plugin_install_dir()
+    staging: Path | None = None
+    backup: Path | None = None
+    backup_created = False
     try:
-        if target.exists():
-            shutil.rmtree(target)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.mkdir(parents=True, exist_ok=True)
-        for name in PLUGIN_INSTALL_FILES:
-            source = packaged / name
-            if not source.exists():
-                continue
-            destination = target / name
-            if source.is_dir():
-                shutil.copytree(source, destination)
-            else:
-                shutil.copy2(source, destination)
-    except OSError as exc:
-        return None, f"could not stage the plugin under {target}: {exc}"
-    try:
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{target.name}-staging-", dir=target.parent)
+        )
+        _stage_bundled_plugin(packaged, staging)
         completed = subprocess.run(  # noqa: S603 - operator opted in
-            ["bun", "install", "--cwd", str(target)],
+            ["bun", "install", "--frozen-lockfile", "--cwd", str(staging)],
             capture_output=True,
             text=True,
             timeout=PLUGIN_INSTALL_TIMEOUT,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"could not install the plugin dependencies with Bun: {exc}"
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-        return None, "bun install failed: " + (detail[-1] if detail else "no output")
-    if not (target / "node_modules" / PLUGIN_RUNTIME_PEER).is_dir():
-        return None, f"bun install did not leave {PLUGIN_RUNTIME_PEER} beside the plugin"
-    return target, None
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+            raise RuntimeError(
+                "bun install failed: " + (detail[-1] if detail else "no output")
+            )
+        if not (staging / "node_modules" / PLUGIN_RUNTIME_PEER).is_dir():
+            raise RuntimeError(
+                f"bun install did not leave {PLUGIN_RUNTIME_PEER} beside the plugin"
+            )
+        if target.exists():
+            backup = target.with_name(
+                f".{target.name}-backup-{os.getpid()}-{time.time_ns()}"
+            )
+            target.rename(backup)
+            backup_created = True
+        staging.rename(target)
+        staging = None
+        if backup is not None and backup.exists():
+            try:
+                _remove_install_path(backup)
+            except OSError:
+                pass  # The new install is live; a stale backup is harmless.
+        return target, None
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        note = f"could not activate the staged plugin under {target}: {exc}"
+        if backup_created:
+            try:
+                if target.exists():
+                    # Do not delete an unexpected directory: the original is
+                    # still recoverable at the backup path.
+                    note += f"; original installation preserved at {backup}"
+                else:
+                    backup.rename(target)
+            except OSError as restore_exc:
+                note += f"; recovery required at {backup}: {restore_exc}"
+        if staging is not None:
+            try:
+                _remove_install_path(staging)
+            except OSError:
+                pass
+        return None, note
+
+
+def _plugin_dependencies_note(path: Path) -> str:
+    """Why a discovered directory will not load, without changing it."""
+    return (
+        f"{path} has no installed dependencies, so OpenCode will report the "
+        "plugin as failed (Cannot find package 'solid-js'). Run `bun install` "
+        "in that directory"
+    )
+
+
+DRY_RUN_NOTE = (
+    "Dry run: no files were changed, Bun was not run, and plugin loading "
+    "was not verified."
+)
+
+
+def _plan_plugin(explicit: str | None) -> tuple[Path | None, str | None]:
+    """Read-only plugin discovery for ``--dry-run``.
+
+    This mirrors :func:`_prepare_plugin`'s source precedence and notes, but
+    never stages, copies, deletes or installs: a preview must be able to run
+    against a real machine without changing it.  For a bundled wheel copy the
+    preview names the directory a normal setup would stage into.
+    """
+    path = _plugin_directory(explicit)
+    if path is None:
+        return None, "the TUI plugin was not found"
+    if (path / "node_modules" / PLUGIN_RUNTIME_PEER).is_dir():
+        return path, None
+    packaged = Path(__file__).resolve().parent / "plugin"
+    if explicit is None and path == packaged:
+        target = _plugin_install_dir()
+        note = (
+            f"the bundled plugin would be staged at {target}; a normal setup "
+            "would install its runtime dependencies with Bun"
+        )
+        if not _bun_available():
+            note += ". " + _bundled_bun_prerequisite()
+        return target, note + ". " + DRY_RUN_NOTE
+    # An explicit path is the operator's choice: honour it, but say why the
+    # host will fail to load it.  A checkout is theirs to fix, not ours.
+    return path, _plugin_dependencies_note(path) + " " + DRY_RUN_NOTE
 
 
 def _prepare_plugin(explicit: str | None) -> tuple[Path | None, str | None]:
@@ -1990,11 +2381,7 @@ def _prepare_plugin(explicit: str | None) -> tuple[Path | None, str | None]:
         return _install_bundled_plugin()
     # An explicit path is the operator's choice: honour it, but say why the
     # host will fail to load it.  A checkout is theirs to fix, not ours.
-    return path, (
-        f"{path} has no installed dependencies, so OpenCode will report the "
-        "plugin as failed (Cannot find package 'solid-js'). Run `bun install` "
-        "in that directory"
-    )
+    return path, _plugin_dependencies_note(path)
 
 
 def opencode_setup(args: argparse.Namespace) -> int:
@@ -2033,7 +2420,10 @@ def opencode_setup(args: argparse.Namespace) -> int:
 
     block = json.loads(agent_config("opencode", args.port, None, models))
     document.setdefault("provider", {}).update(block["provider"])
-    plugin, plugin_note = _prepare_plugin(args.plugin)
+    if args.dry_run:
+        plugin, plugin_note = _plan_plugin(args.plugin)
+    else:
+        plugin, plugin_note = _prepare_plugin(args.plugin)
     if plugin_note:
         print(f"tamias opencode setup: {plugin_note}", file=sys.stderr)
     cli_path = _opencode_cli_path()
@@ -2932,6 +3322,28 @@ def limits_command(args: argparse.Namespace) -> int:
         ledger.close()
 
 
+def _positive_retention_arg(name: str) -> Callable[[str], int]:
+    """argparse converter for a positive retention count.
+
+    Rejecting here keeps an invalid flag from ever reaching command dispatch,
+    let alone opening --db, while sharing the Store's own validation rule.
+    """
+
+    def convert(value: str) -> int:
+        try:
+            parsed = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"{name} must be an integer (got {value!r})"
+            ) from exc
+        try:
+            return _positive_retention(parsed, name)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return convert
+
+
 def prune(args: argparse.Namespace) -> int:
     """Delete old rows from a request log; ``--dry-run`` only reports."""
     store = Store(args.db)
@@ -3576,6 +3988,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="USD reserved for one request before it is forwarded",
     )
     serve_parser.add_argument(
+        "--strict-budget",
+        action="store_true",
+        help="use the deterministic BudgetGuard contract: computed per-request "
+        "ceilings, exact reservation identity, no TTL release of uncertain "
+        "holds, and no unreserved retry/failover attempts",
+    )
+    serve_parser.add_argument(
+        "--strict-budget-input-tokens",
+        type=int,
+        default=None,
+        help="administrator-declared upper bound on input tokens for every "
+        "request admitted by --strict-budget; without it, billable requests "
+        "fail closed (raw request bytes are never used as a token bound)",
+    )
+    serve_parser.add_argument(
         "--registry",
         default=None,
         help="TOML capability catalogue; apply mode sends an effort only for a "
@@ -4100,10 +4527,14 @@ def build_parser() -> argparse.ArgumentParser:
     prune_parser.add_argument("--db", required=True, help="path to the proxy sqlite log")
     keep = prune_parser.add_mutually_exclusive_group(required=True)
     keep.add_argument(
-        "--keep-days", type=int, help="delete rows older than this many days"
+        "--keep-days",
+        type=_positive_retention_arg("--keep-days"),
+        help="delete rows older than this many days",
     )
     keep.add_argument(
-        "--keep-rows", type=int, help="keep only the most recent this many rows"
+        "--keep-rows",
+        type=_positive_retention_arg("--keep-rows"),
+        help="keep only the most recent this many rows",
     )
     prune_parser.add_argument(
         "--dry-run", action="store_true", help="print what would be deleted without deleting"
@@ -4134,9 +4565,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     admin_parser = sub.add_parser(
-        "admin", help="manage company keys and signed project manifests"
+        "admin",
+        help="manage company keys, signed project manifests and strict budget recovery",
     )
     admin_sub = admin_parser.add_subparsers(dest="admin_command", required=True)
+
+    budget_parser = admin_sub.add_parser(
+        "budget", help="inspect and recover strict budget holds and lockouts"
+    )
+    budget_sub = budget_parser.add_subparsers(dest="budget_command", required=True)
+    holds_parser = budget_sub.add_parser(
+        "holds", help="list outstanding strict budget holds"
+    )
+    holds_parser.add_argument("--keys-db", default=_default_keys_db())
+    holds_parser.add_argument("--key", default=None, help="show holds for one key_id")
+    status_parser = budget_sub.add_parser(
+        "status", help="show one key's strict budget reconciliation"
+    )
+    status_parser.add_argument("--keys-db", default=_default_keys_db())
+    status_parser.add_argument("--key", required=True)
+    resolve_parser = budget_sub.add_parser(
+        "resolve", help="settle one uncertain strict hold with an attributed reason"
+    )
+    resolve_parser.add_argument("--keys-db", default=_default_keys_db())
+    resolve_parser.add_argument("--key", required=True)
+    resolve_parser.add_argument("--reservation-id", type=int, required=True)
+    resolve_parser.add_argument(
+        "--usd", required=True, help="USD to charge: 0 with proof of non-billing, else the ceiling"
+    )
+    resolve_parser.add_argument("--reason", required=True, help="operator proof and identity")
+    resolve_group = resolve_parser.add_mutually_exclusive_group()
+    resolve_group.add_argument("--dry-run", action="store_true", help="print, but write nothing")
+    resolve_group.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    clear_parser = budget_sub.add_parser(
+        "clear-overshoot", help="record an attributed release of an overshoot lockout"
+    )
+    clear_parser.add_argument("--keys-db", default=_default_keys_db())
+    clear_parser.add_argument("--key", required=True)
+    clear_parser.add_argument("--reason", required=True, help="operator proof and identity")
+    clear_group = clear_parser.add_mutually_exclusive_group()
+    clear_group.add_argument("--dry-run", action="store_true", help="print, but write nothing")
+    clear_group.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+
     key_parser = admin_sub.add_parser("key", help="issue, list or revoke company keys")
     key_sub = key_parser.add_subparsers(dest="key_command", required=True)
     issue_parser = key_sub.add_parser(

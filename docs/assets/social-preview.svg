@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title desc">
+  <title id="title">Tamias — Big brain. Small bill.</title>
+  <desc id="desc">GitHub social preview for Tamias, an open-source LLM gateway for cost-aware routing, usage visibility and budget control.</desc>
+  <rect width="1280" height="640" fill="#101820"/>
+  <g opacity="0.5" stroke="#0D9488" stroke-width="1">
+    <path d="M0 96H1280" opacity="0.07"/>
+    <path d="M0 544H1280" opacity="0.07"/>
+    <path d="M1040 0V640" opacity="0.07"/>
+  </g>
+  <g transform="translate(80 72)">
+    <rect width="112" height="112" rx="28" fill="#0D9488"/>
+    <rect x="26" y="29" width="60" height="11" rx="5.5" fill="#F5F7FA"/>
+    <rect x="26" y="50" width="42" height="11" rx="5.5" fill="#F5F7FA" opacity="0.9"/>
+    <rect x="26" y="71" width="26" height="11" rx="5.5" fill="#F5F7FA" opacity="0.8"/>
+    <circle cx="81" cy="76" r="6" fill="#101820"/>
+  </g>
+  <text x="224" y="164" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="120" font-weight="700" letter-spacing="-3" fill="#F5F7FA">Tamias</text>
+  <text x="80" y="332" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="62" font-weight="700" fill="#F5F7FA">Big brain. Small bill.</text>
+  <text x="80" y="382" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="28" font-weight="600" fill="#99F6E4">Let AI cook. Not your wallet.</text>
+  <text x="80" y="452" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="30" fill="#CBD5E1">Open-source LLM gateway for cost-aware routing,</text>
+  <text x="80" y="492" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="30" fill="#CBD5E1">usage visibility and budget control.</text>
+  <g font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="18" font-weight="700" letter-spacing="2">
+    <rect x="80" y="548" width="146" height="42" rx="21" fill="#16232D" stroke="#0D9488"/>
+    <text x="112" y="575" fill="#99F6E4">ROUTE</text>
+    <rect x="242" y="548" width="166" height="42" rx="21" fill="#16232D" stroke="#0D9488"/>
+    <text x="272" y="575" fill="#99F6E4">OBSERVE</text>
+    <rect x="424" y="548" width="164" height="42" rx="21" fill="#16232D" stroke="#0D9488"/>
+    <text x="454" y="575" fill="#99F6E4">CONTROL</text>
+  </g>
+  <g transform="translate(1000 140)" fill="none" stroke-linecap="round">
+    <path d="M0 132C72 132 72 52 144 52" stroke="#0D9488" stroke-width="4" opacity="0.8"/>
+    <path d="M0 198C96 198 96 98 192 98" stroke="#64748B" stroke-width="3" opacity="0.5"/>
+    <circle cx="0" cy="132" r="9" fill="#0D9488" stroke="none"/>
+    <circle cx="144" cy="52" r="9" fill="#99F6E4" stroke="none"/>
+    <circle cx="192" cy="98" r="7" fill="#64748B" stroke="none"/>
+  </g>
+</svg>

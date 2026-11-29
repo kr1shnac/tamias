@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tamias"
-version = "1.0.2"
-description = "Provider-agnostic proxy that routes each request to the cheapest model that can do the work, fails over, and meters what it saved."
-readme = "README.md"
+version = "2.0.0"
+description = "Open-source LLM gateway for cost-aware routing, usage visibility and budget control."
+readme = "PYPI.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -75,6 +75,9 @@ packages = ["src/tamias"]
 "tamias-opencode-plugin/tui.tsx" = "tamias/plugin/tui.tsx"
 "tamias-opencode-plugin/src" = "tamias/plugin/src"
 "tamias-opencode-plugin/package.json" = "tamias/plugin/package.json"
+# Bun must install from the pinned peer versions, not resolve a new major on
+# the operator's machine. CI verifies the same lockfile with --frozen-lockfile.
+"tamias-opencode-plugin/bun.lock" = "tamias/plugin/bun.lock"
 # Without this the host's Bun loader defaults to React's JSX runtime and the
 # pop-up fails to import; the file carries `jsxImportSource: @opentui/solid`.
 "tamias-opencode-plugin/tsconfig.json" = "tamias/plugin/tsconfig.json"
@@ -83,8 +86,8 @@ packages = ["src/tamias"]
 # Allowlist, not a denylist: only the package and the files a consumer needs
 # ship in the source distribution. Anything not named here (tests/, docs/,
 # scripts/, examples/, AGENTS.md, the root prices.*.toml sheets) is excluded by
-# default. Metadata files (pyproject.toml, LICENSE, README.md, CHANGELOG.md,
-# PKG-INFO) are always added by the builder.
+# default. Metadata files (pyproject.toml, LICENSE, README.md, PYPI.md,
+# CHANGELOG.md, PKG-INFO) are always added by the builder.
 include = [
     "/src/tamias",
     # `python -m build` builds the wheel from the sdist, so the pop-up source
@@ -92,9 +95,11 @@ include = [
     "/tamias-opencode-plugin/tui.tsx",
     "/tamias-opencode-plugin/src",
     "/tamias-opencode-plugin/package.json",
+    "/tamias-opencode-plugin/bun.lock",
     "/tamias-opencode-plugin/tsconfig.json",
     "/LICENSE",
     "/README.md",
+    "/PYPI.md",
     "/CHANGELOG.md",
 ]
 

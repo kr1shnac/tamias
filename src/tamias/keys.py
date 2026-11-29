@@ -241,14 +241,32 @@ class KeyStore:
     def close(self) -> None:
         self._conn.close()
 
-    def budget(self, *, ttl_seconds: int = DEFAULT_RESERVATION_TTL_SECONDS) -> BudgetLedger:
+    def budget(
+        self,
+        *,
+        ttl_seconds: int = DEFAULT_RESERVATION_TTL_SECONDS,
+        strict: bool = False,
+    ) -> BudgetLedger:
         """The spend ledger, sharing this store's connection and lock.
 
         Built lazily and cached, so a store that never enforces a budget -- every
         ``tamias admin key`` command, most tests -- never creates the tables.
+        ``strict=True`` selects the deterministic BudgetGuard contract.
         """
         if self._ledger is None:
-            self._ledger = BudgetLedger(self._conn, self._lock, ttl_seconds=ttl_seconds)
+            self._ledger = BudgetLedger(
+                self._conn, self._lock, ttl_seconds=ttl_seconds, strict=strict
+            )
+        elif strict != self._ledger.strict:
+            # A process cannot silently change a ledger's contract.  Upgrading a
+            # legacy ledger in place could reinterpret old holds; downgrading a
+            # strict one would turn retained holds back into expiring ones.  The
+            # caller must open the database with the mode it was created with.
+            raise BudgetError(
+                "this key store already has a "
+                f"{'strict' if self._ledger.strict else 'legacy'} budget ledger; "
+                "open it with the matching budget mode"
+            )
         return self._ledger
 
     def issue(

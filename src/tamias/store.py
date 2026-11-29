@@ -288,6 +288,20 @@ class StoreError(ValueError):
     """
 
 
+def _positive_retention(value: object, name: str) -> int:
+    """Return a positive retention count, or reject it before any deletion.
+
+    Zero and negatives are not "keep less": with ``keep_rows`` they retain no
+    rows (or, for -1, all of them via SQLite's unlimited LIMIT), and with
+    ``keep_days`` they move the cutoff into the future and drop the ledger.
+    Booleans are rejected too: ``True`` is an ``int`` in Python but is not a
+    retention count a caller meant to type.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer (got {value!r})")
+    return value
+
+
 class Store:
     """Append-only request log backed by a local SQLite file.
 
@@ -499,11 +513,16 @@ class Store:
         ``keep_days`` drops rows whose parseable timestamp is older than that
         many days; an unparseable timestamp is never assumed old.  ``keep_rows``
         drops every row but the newest N by id.  At least one policy is
-        required.  With ``dry_run`` nothing is deleted, but the same counts are
-        computed and returned, for ``tamias prune --dry-run``.
+        required, and every supplied policy must be a positive integer.  With
+        ``dry_run`` nothing is deleted, but the same counts are computed and
+        returned, for ``tamias prune --dry-run``.
         """
         if keep_days is None and keep_rows is None:
             raise ValueError("prune requires keep_days and/or keep_rows")
+        if keep_days is not None:
+            keep_days = _positive_retention(keep_days, "keep_days")
+        if keep_rows is not None:
+            keep_rows = _positive_retention(keep_rows, "keep_rows")
         with self._lock:
             total = int(self._conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
             doomed: set[int] = set()

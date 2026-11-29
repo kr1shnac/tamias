@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse
 from tamias import pricing, router, session
 from tamias import providers as providers_mod
 from tamias import sse as sse_module
+from tamias.budget import mark_request_forwarded, release_unforwarded_reservation
 from tamias.pricing import PriceSheet
 from tamias.types import CostBreakdown, Decision, Usage
 from tamias.upstream import (
@@ -330,6 +331,9 @@ def register_routes(
         was paid, so the request is metered rather than dropped.  Token counts
         are UNKNOWN and the status is the proxy's own 502-class answer.
         """
+        ledger = getattr(app.state, "budget_ledger", None)
+        if ledger is not None and release_unforwarded_reservation(ledger):
+            return
         awaited = report.get("session_id")
         if awaited is None:
             return
@@ -441,6 +445,9 @@ def register_routes(
             raise
 
     async def _responses(request: Request, report: dict[str, Any]) -> Response:
+        clear = getattr(app.state, "clear_budget_context", None)
+        if clear is not None:
+            clear()
         raw = await request.body()
         try:
             body = json.loads(raw)
@@ -453,10 +460,9 @@ def register_routes(
             dict(request.headers.items()), body, session_salt, wire=session.WIRE_RESPONSES
         )
         model_requested = _model_name(body.get("model"))
-        if authorize is not None:
-            denied = await authorize(request, body.get("model"), raw)
-            if denied is not None:
-                return denied
+        # Resolve the wire and build the exact outbound request before reserving.
+        # A local refusal below has never reached a provider and must not settle
+        # a budget hold at the reservation ceiling.
         unsupported_wire = getattr(app.state, "unsupported_wire", None)
         blocked = (
             unsupported_wire(model_requested, "responses")
@@ -498,15 +504,21 @@ def register_routes(
             ),
         )
         started = time.perf_counter()
-        # What a row needs if the caller leaves before the upstream answers.
+        # Publish the cancellation identity before admission so an interrupted
+        # reservation can be released by its exact id.
         report.update(
             session_id=session_id,
             model_requested=model_requested,
             started=started,
             project=getattr(request.state, "project", None),
         )
+        if authorize is not None:
+            denied = await authorize(request, body.get("model"), outgoing.content)
+            if denied is not None:
+                return denied
         if not body.get("stream"):
             try:
+                mark_request_forwarded()
                 upstream = await upstream_send(client, outgoing)
             except UpstreamFailure as exc:
                 await record(
@@ -547,6 +559,7 @@ def register_routes(
             )
 
         try:
+            mark_request_forwarded()
             upstream = await upstream_send(client, outgoing, stream=True)
         except UpstreamFailure as exc:
             await record(

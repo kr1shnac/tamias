@@ -4,6 +4,7 @@ import math
 import tomllib
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,8 @@ __all__ = [
     "compute_cost",
     "price_for",
     "assume_cache_warm",
+    "Ceiling",
+    "conservative_ceiling_usd",
 ]
 
 TOKENS_PER_RATE_UNIT = 1_000_000
@@ -253,6 +256,101 @@ def can_price(
     if price is None or price.tiers:
         return False
     return price.input is not None and price.output is not None
+
+
+@dataclass(frozen=True, slots=True)
+class Ceiling:
+    """A conservative, pinned list-price ceiling for one request.
+
+    ``usd`` is already rounded up to whole micro-dollars.  ``basis`` records the
+    rates and bounds used so the exact calculation can be audited later; a
+    reservation carries it for its whole lifetime.
+    """
+
+    usd: Decimal
+    basis: str
+    price_sheet_date: str
+    max_input_rate: Decimal
+    output_rate: Decimal
+    fixed_fee_usd: Decimal
+    input_upper_tokens: int
+    output_upper_tokens: int
+    priced_as: str | None = None
+
+
+def conservative_ceiling_usd(
+    model: str,
+    sheet: PriceSheet,
+    *,
+    aliases: Iterable[str] = (),
+    input_upper_tokens: int,
+    output_upper_tokens: int,
+    fixed_fee_usd: object = None,
+) -> Ceiling | None:
+    """The smallest provably conservative list-price ceiling, or None.
+
+    Supported pricing: the five flat per-million-token rates in
+    :class:`ModelPrice` (input, cached input, both cache-write buckets, output)
+    and an optional fixed fee.  Tiered entries and unquoted rates are not
+    bounded, so they fail closed.
+
+    Every prompt token is charged at the *highest* quoted input-side rate,
+    because the gateway does not know which cache bucket a provider will place
+    it in.  Every completion token -- including reasoning tokens, which the
+    supported APIs count inside output usage -- is charged at the output rate.
+    Bounds must be genuine upper bounds supplied by caller; a bytes/4 estimate
+    is not one.  ``None`` means no trustworthy bound could be established.
+    """
+    if (
+        isinstance(input_upper_tokens, bool)
+        or not isinstance(input_upper_tokens, int)
+        or input_upper_tokens < 0
+        or isinstance(output_upper_tokens, bool)
+        or not isinstance(output_upper_tokens, int)
+        or output_upper_tokens < 0
+    ):
+        return None
+    price, priced_as = price_for(sheet, model, aliases)
+    if price is None or price.tiers:
+        return None
+    rates = {
+        "input": price.input,
+        "cached_input": price.cached_input,
+        "cache_write": price.cache_write,
+        "cache_write_1h": price.cache_write_1h,
+        "output": price.output,
+    }
+    if any(rate is None or not math.isfinite(rate) or rate < 0 for rate in rates.values()):
+        return None
+    try:
+        fixed = Decimal("0") if fixed_fee_usd is None else Decimal(str(fixed_fee_usd))
+    except (InvalidOperation, ValueError):
+        return None
+    if not fixed.is_finite() or fixed < 0:
+        return None
+    input_rate = max(Decimal(str(rates[name])) for name in RATE_FIELDS if name != "output")
+    output_rate = Decimal(str(rates["output"]))
+    total = (
+        Decimal(input_upper_tokens) * input_rate + Decimal(output_upper_tokens) * output_rate
+    ) / Decimal(TOKENS_PER_RATE_UNIT)
+    total = (total + fixed).quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+    rate_text = ", ".join(f"{name}={rates[name]!r}" for name in RATE_FIELDS)
+    basis = (
+        f"sheet={sheet.date}; priced_as={priced_as!r}; rates=({rate_text}); "
+        f"input_upper={input_upper_tokens}; output_upper={output_upper_tokens}; "
+        f"fixed_fee_usd={fixed}; rounded=up-to-micro"
+    )
+    return Ceiling(
+        usd=total,
+        basis=basis,
+        price_sheet_date=sheet.date,
+        max_input_rate=input_rate,
+        output_rate=output_rate,
+        fixed_fee_usd=fixed,
+        input_upper_tokens=input_upper_tokens,
+        output_upper_tokens=output_upper_tokens,
+        priced_as=priced_as,
+    )
 
 
 def assume_cache_warm(usage: Usage) -> Usage:

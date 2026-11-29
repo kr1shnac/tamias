@@ -47,9 +47,15 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from tamias import limits as limits_mod
+from tamias import misroute as misroute_mod
 from tamias import pricing, router, session
 from tamias import providers as providers_mod
 from tamias import sse as sse_module
+from tamias.budget import (
+    mark_request_forwarded,
+    release_unforwarded_reservation,
+    retry_permitted,
+)
 from tamias.pricing import PriceSheet
 from tamias.router import RouterConfig
 from tamias.types import CostBreakdown, Decision, SessionState, Usage
@@ -466,7 +472,17 @@ def register_routes(
     # Session state is in-memory only and LRU-bounded, exactly like the chat
     # route's: dropping the least recently used conversation resets it to
     # request 0 rather than letting a public gateway grow without bound.
+    # ``proxy.create_app`` owns one bounded session table and one misroute
+    # policy for every wire.  Reuse them when present: keeping a private
+    # Anthropic-only table would let a downgrade-then-failure strike recorded on
+    # chat be forgotten on Messages, making ``--misroute-penalty`` inert on this
+    # route.  A standalone registration still gets its own table.
     sessions: OrderedDict[str, SessionState] = OrderedDict()
+    shared_sessions = getattr(app.state, "sessions", None)
+    if shared_sessions is not None and not hasattr(shared_sessions, "get_or_create"):
+        shared_sessions = None
+    misroute_policy = getattr(app.state, "misroute_policy", misroute_mod.DEFAULT_POLICY)
+    advance_shared = getattr(app.state, "record_session_outcome", None)
     routing = router.DEFAULT_CONFIG if config is None else config
     catalogue = getattr(app.state, "providers", None)
     if router_mode == "active" and not routing.cheap_model and not len(catalogue or ()):
@@ -500,6 +516,21 @@ def register_routes(
     retry_target = getattr(app.state, "retry_target", None)
     capabilities = getattr(app.state, "registry", None)
 
+    def failover_allowed(request: Request, pinned: bool) -> bool:
+        """The shared one-attempt rule, also on the Messages wire.
+
+        A retry is a second billable connection.  The proxy publishes the same
+        guard it uses on chat so limited keys cannot obtain an unreserved
+        fallback by choosing a different protocol.
+        """
+        guard = getattr(app.state, "budget_disallows_failover", None)
+        limited = (
+            guard(request)
+            if guard is not None
+            else getattr(request.state, "budget_pinned", False)
+        )
+        return retry_permitted(pinned=pinned, budget_pinned=limited)
+
     def current(session_id: str, model: str) -> SessionState:
         """The session's state, registering it on the session's first request.
 
@@ -508,6 +539,8 @@ def register_routes(
         session must leave the counter at 0 while it runs and at 1 afterwards,
         so ``advance`` always has a state to increment.
         """
+        if shared_sessions is not None:
+            return shared_sessions.get_or_create(session_id, model)
         state = sessions.get(session_id)
         if state is not None:
             sessions.move_to_end(session_id)
@@ -538,6 +571,7 @@ def register_routes(
         from ``/v1/chat/completions`` for the same request.
         """
         state = current(session_id, model)
+        escalated_until = getattr(state, "escalated_until", 0)
         if router_mode == "off":
             decision = Decision(action="STAY", target_model=None, reason="router disabled")
         elif pinned:
@@ -546,16 +580,35 @@ def register_routes(
                 target_model=None,
                 reason=f"pinned by client: kept {model}",
             )
+        elif (
+            misroute_policy.enabled
+            and escalated_until
+            and state.request_index < escalated_until
+        ):
+            # The same policy and the same session record as chat: a strike from
+            # either wire holds the model the caller named on both wires.
+            decision = Decision(
+                action="STAY",
+                target_model=None,
+                reason=misroute_mod.escalation_reason(
+                    escalated_until - state.request_index
+                ),
+            )
         else:
             context = getattr(app.state, "route_context", None)
+            router_state = (
+                state.as_session_state() if hasattr(state, "as_session_state") else state
+            )
             decision = router.decide(
                 body,
-                state,
+                router_state,
                 routing,
                 **(context(body, model, "messages") if context is not None else {}),
             )
-            if router_mode != "active":
-                decision = replace(decision, persisted_only=True)
+        if router_mode != "active":
+            # Every non-active branch marks its decision, including off, pin and
+            # escalation: a recorded SWITCH must never pass as an applied one.
+            decision = replace(decision, persisted_only=True)
         logger.info(
             "session=%s prior_requests=%d model=%s mode=%s decision=%s target=%s reason=%s",
             session_id,
@@ -588,6 +641,11 @@ def register_routes(
     ) -> None:
         """Count this request, note the model it ran on, and restart the clock
         only when the model that ran is not the one the caller named."""
+        if advance_shared is not None:
+            # The proxy's recorder owns the misroute fields and the policy; this
+            # wire must not reimplement them and drift.
+            advance_shared(session_id, model_used, decision, model_requested)
+            return
         state = current(session_id, model_used)
         last_switch = state.last_switch_index
         if (
@@ -697,6 +755,9 @@ def register_routes(
         was paid, so the request is metered rather than dropped.  Token counts
         are UNKNOWN and the status is the proxy's own 502-class answer.
         """
+        ledger = getattr(app.state, "budget_ledger", None)
+        if ledger is not None and release_unforwarded_reservation(ledger):
+            return
         awaited = report.get("session_id")
         if awaited is None:
             return
@@ -800,6 +861,9 @@ def register_routes(
             raise
 
     async def _messages(request: Request, report: dict[str, Any]) -> Response:
+        clear = getattr(app.state, "clear_budget_context", None)
+        if clear is not None:
+            clear()
         raw = await request.body()
         try:
             body = json.loads(raw)
@@ -815,6 +879,8 @@ def register_routes(
         # The decision comes before the gate so the gate can price and cap the
         # model that will actually run.
         pinned = router.pin_requested(dict(request.headers.items()))
+        # ``budget_pinned`` is set by ``authorize`` below; read it lazily at the
+        # retry sites so the post-gate value is observed.
         decision = plan(
             session_id,
             body,
@@ -827,11 +893,6 @@ def register_routes(
             enabled=router_mode == "active",
             allowed=None if allowed_models is None else allowed_models(request),
         )
-        if authorize is not None:
-            denied = await authorize(request, body.get("model"), raw, effective=routed_model)
-            if denied is not None:
-                return denied
-
         # A provider that answered 404 here is remembered as not serving this
         # wire.  Refuse the request before forwarding it, and never substitute
         # another model: the caller asked for a wire this provider does not
@@ -889,7 +950,8 @@ def register_routes(
 
         outgoing = build(routed_model)
         started = time.perf_counter()
-        # What a row needs if the caller leaves before the upstream answers.
+        # Publish the cancellation identity before admission: a cancellation
+        # during reservation can then release the exact hold at zero.
         report.update(
             session_id=session_id,
             model_requested=model_requested,
@@ -897,9 +959,19 @@ def register_routes(
             started=started,
             project=getattr(request.state, "project", None),
         )
+        # Price the final outbound bytes and model, exactly as they will be
+        # sent.  The allowlist still checks the caller's original model; the
+        # budget gate prices the routing target.
+        if authorize is not None:
+            denied = await authorize(
+                request, body.get("model"), outgoing.content, effective=routed_model
+            )
+            if denied is not None:
+                return denied
 
         if not body.get("stream"):
             try:
+                mark_request_forwarded()
                 upstream = await upstream_send(client, outgoing)
             except UpstreamFailure as exc:
                 await record(
@@ -922,7 +994,7 @@ def register_routes(
             # retried on a model that passed all three gates.  The refusal is
             # remembered first: that is what keeps the next request away too.
             if (
-                not pinned
+                failover_allowed(request, pinned)
                 and retry_target is not None
                 and limits_mod.retryable(upstream.status_code)
             ):
@@ -948,6 +1020,7 @@ def register_routes(
                     routed_model = applied
                     running_model = applied
                     try:
+                        mark_request_forwarded()
                         upstream = await upstream_send(client, build(applied))
                     except UpstreamFailure as exc:
                         await record(
@@ -1002,6 +1075,7 @@ def register_routes(
             )
 
         try:
+            mark_request_forwarded()
             upstream = await upstream_send(client, outgoing, stream=True)
         except UpstreamFailure as exc:
             await record(
@@ -1024,7 +1098,7 @@ def register_routes(
         if remember_limit is not None:
             await remember_limit(running_model, upstream, wire="messages")
         if (
-            not pinned
+            failover_allowed(request, pinned)
             and retry_target is not None
             and limits_mod.retryable(upstream.status_code)
         ):
@@ -1048,6 +1122,7 @@ def register_routes(
                 routed_model = applied
                 running_model = applied
                 try:
+                    mark_request_forwarded()
                     upstream = await upstream_send(client, build(applied), stream=True)
                 except UpstreamFailure as exc:
                     await record(
@@ -1098,7 +1173,7 @@ def register_routes(
                     remember_transport_failure(running_model, wire="messages")
                 fallback = (
                     retry_target(body, running_model, wire="messages")
-                    if retry_target is not None and not pinned
+                    if retry_target is not None and failover_allowed(request, pinned)
                     else ""
                 )
                 if fallback:
@@ -1132,6 +1207,7 @@ def register_routes(
                 routed_model = applied
                 running_model = applied
                 try:
+                    mark_request_forwarded()
                     upstream = await upstream_send(client, build(applied), stream=True)
                     first, chunks = await first_chunk(upstream, first_chunk_timeout)
                 except UpstreamFailure as retry_exc:

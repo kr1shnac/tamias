@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="980" viewBox="0 0 640 980" role="img" aria-labelledby="title desc">
+  <title id="title">Tamias request lifecycle</title>
+  <desc id="desc">Forwarded API requests pass authentication and validation, then a route class: Chat and Messages are eligible for deterministic routing, Responses is metered only and never rewritten, and other API paths are count-only passthrough. On metered routes, provider and wire preflight happens before budget admission, then upstream execution, usage metering and settlement, and the SQLite ledger.</desc>
+  <rect width="640" height="980" rx="28" fill="#101820"/>
+  <rect x="1" y="1" width="638" height="978" rx="27" fill="none" stroke="#1E2E3A"/>
+  <text x="40" y="58" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="34" font-weight="700" fill="#F5F7FA">Request lifecycle</text>
+  <text x="40" y="90" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#94A3B8">One authenticated path with explicit financial boundaries.</text>
+
+  <rect x="40" y="120" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="154" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Client request</text>
+  <text x="64" y="180" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">Chat · Messages · Responses · other paths</text>
+
+  <rect x="40" y="212" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="246" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Authentication + validation</text>
+  <text x="64" y="272" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">auth · body · allowlist</text>
+
+  <rect x="40" y="304" width="560" height="156" rx="14" fill="#16232D" stroke="#0D9488"/>
+  <text x="64" y="338" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Route class</text>
+  <text x="64" y="374" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="600" fill="#99F6E4">Chat / Messages</text>
+  <text x="232" y="374" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">eligible deterministic routing</text>
+  <text x="64" y="408" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="600" fill="#99F6E4">Responses</text>
+  <text x="232" y="408" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">metered only · never rewritten</text>
+  <text x="64" y="442" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" font-weight="600" fill="#99F6E4">Other API paths</text>
+  <text x="232" y="442" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">count-only · no token pricing</text>
+
+  <rect x="40" y="476" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="510" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Provider + wire preflight</text>
+  <text x="64" y="536" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">refuse before any financial reservation</text>
+
+  <rect x="40" y="568" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="602" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Budget admission</text>
+  <text x="64" y="628" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">reserve before forwarding · settle after</text>
+
+  <rect x="40" y="660" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="694" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Upstream execution</text>
+  <text x="64" y="720" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">provider API</text>
+
+  <rect x="40" y="752" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="786" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">Meter + settle</text>
+  <text x="64" y="812" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">usage · computed cost · holds</text>
+
+  <rect x="40" y="844" width="560" height="76" rx="14" fill="#16232D" stroke="#2B3C4A"/>
+  <text x="64" y="878" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="26" font-weight="600" fill="#F5F7FA">SQLite ledger</text>
+  <text x="64" y="904" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="19" fill="#CBD5E1">report · reconcile · OpenCode</text>
+
+  <path d="M320 196V206" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+  <path d="M320 288V298" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+  <path d="M320 460V470" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+  <path d="M320 552V562" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+  <path d="M320 644V654" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+  <path d="M320 736V746" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+  <path d="M320 828V838" stroke="#0D9488" stroke-width="2.5" fill="none" marker-end="url(#arrow-teal)"/>
+
+  <defs>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#0D9488"/>
+    </marker>
+  </defs>
+</svg>
