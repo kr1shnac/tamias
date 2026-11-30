@@ -7,18 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.0] - 2026-11-29
 
-> **Release-candidate entry; not published.** This major version records six
-> externally visible contract changes relative to published `1.0.2`. An earlier
-> held engineering tree carried these changes while labelled `1.1.0`; that
-> label was held.
-> See [`docs/MIGRATION_2_0.md`](docs/MIGRATION_2_0.md) before tagging. Local
-> engineering validation is complete; remote CI has **NOT RUN**, publication has
-> **NOT RUN**, and `2.0.0` is not yet available on PyPI.
+> **Published.** `2.0.0` is available on [PyPI](https://pypi.org/project/tamias/2.0.0/)
+> and tagged as [`v2.0.0`](https://github.com/kr1shnac/tamias/releases/tag/v2.0.0).
+> This major version records six externally visible contract changes relative to
+> published `1.0.2`. An earlier held engineering tree carried these changes while
+> labelled `1.1.0`; that label was held.
+> See [`docs/MIGRATION_2_0.md`](docs/MIGRATION_2_0.md) before upgrading.
 
 A cross-platform and provider-agnostic proof pass: the Windows quoting holes are
 closed, the same gate runs on macOS and Windows, any provider's billing export
 can be reconciled, the documented live A/B actually exists, and the pop-up stops
-describing an arithmetic estimate as a realised saving. This candidate also adds
+describing an arithmetic estimate as a realised saving. This release also adds
 an opt-in deterministic strict-budget contract with pinned admission pricing and
 explicit legacy/strict separation.
 

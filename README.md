@@ -12,18 +12,26 @@ what actually ran, the computed list-price cost, and whether a deterministic rul
 moved the request to an approved cheaper model.
 
 [![PyPI](https://img.shields.io/pypi/v/tamias?color=0F766E)](https://pypi.org/project/tamias/)
+[![CI](https://github.com/kr1shnac/tamias/actions/workflows/ci.yml/badge.svg)](https://github.com/kr1shnac/tamias/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-0F766E.svg)](LICENSE)
 [![Python 3.11–3.14](https://img.shields.io/badge/python-3.11--3.14-0F766E.svg)](pyproject.toml)
 
+Install the published package from PyPI:
+
 ```sh
-# 2.0.0 candidate, from this checkout
+python -m pip install tamias
+tamias demo
+```
+
+From source instead:
+
+```sh
 python -m pip install .
 tamias demo
 ```
 
-> **Release status:** `2.0.0` is a source-level release candidate. PyPI currently
-> lists `1.0.2`; the commands above install this checkout, not the published
-> package. Remote CI, publication and the GitHub release have **NOT RUN**.
+> **Published:** `2.0.0` is available on [PyPI](https://pypi.org/project/tamias/2.0.0/)
+> and tagged as [`v2.0.0`](https://github.com/kr1shnac/tamias/releases/tag/v2.0.0).
 > Read [`docs/MIGRATION_2_0.md`](docs/MIGRATION_2_0.md) before upgrading.
 
 ## See Tamias in action
@@ -81,7 +89,7 @@ cheaper model preserves quality for every task.
 
 ## Engineering confidence
 
-Local validation results accepted for this candidate:
+Validation results accepted for this release:
 
 - **1,583** main Python tests passed.
 - **61** independent adversarial QA tests passed.
@@ -92,9 +100,11 @@ Local validation results accepted for this candidate:
 The financial benchmark is offline ledger accounting against an independent
 arithmetic oracle. It is not live LLM traffic, provider invoices, measured
 production savings or a throughput claim. The 11 publication-workflow tests are
-a subset of the main suite and are not counted again. Remote CI for `2.0.0` has
-not run. See [`docs/VERIFICATION.md`](docs/VERIFICATION.md) and
-[`benchmark/README.md`](benchmark/README.md).
+a subset of the main suite and are not counted again. Canonical CI and the
+publication workflow passed for the tagged release; see
+[`docs/VERIFICATION.md`](docs/VERIFICATION.md),
+[`benchmark/README.md`](benchmark/README.md) and the
+[publication run](https://github.com/kr1shnac/tamias/actions/runs/46425954969).
 
 ## Architecture and routing modes
 
