@@ -48,10 +48,16 @@ Writing `environment: pypi` in YAML only creates an unprotected environment.
 A repository admin must configure all of the following in GitHub settings:
 
 1. **Environment** `pypi` with **Required reviewers** (maintainers who may
-   approve a release), **prevent self-review**, and **Allow administrators to
-   bypass configured protection rules** disabled. A wait timer is recommended.
-   This environment approval is the explicit maintainer gate for the privileged
-   `publish` job.
+   approve a release) and **Allow administrators to bypass configured
+   protection rules** disabled. A wait timer is recommended. This environment
+   approval is the explicit maintainer gate for the privileged `publish` job.
+
+   Tamias currently operates under a **single-maintainer release policy**:
+   approval remains mandatory, but **prevent self-review** is disabled because
+   there is no second maintainer to review independently. This is an explicit,
+   documented limitation of a one-maintainer project, not a bypass of the
+   workflow's technical checks. Once a second active maintainer exists, enable
+   `prevent self-review` so the gate requires an independent approver.
 2. **Deployment branches and tags** for the environment restricted to the
    default branch (`master`), because `workflow_dispatch` runs from the default
    branch even when the build checks out the release commit.
