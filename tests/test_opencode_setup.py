@@ -504,24 +504,48 @@ def _isolated_paths(
 def _fake_bun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path]:
-    """A fake Bun on PATH; its marker and installed peer are observable."""
+    """A fake Bun on PATH; its structured calls and installed peer are observable.
+
+    A shell script named ``bun`` is not discoverable via PATHEXT on Windows, so
+    that platform gets a ``bun.cmd`` wrapper around the same Python fixture.
+    """
     bindir = tmp_path / "fake-bin"
     bindir.mkdir(exist_ok=True)
     marker = tmp_path / "bun-invocations"
-    executable = bindir / "bun"
-    executable.write_text(
-        "#!/bin/sh\n"
-        'printf "%s\\n" "$*" >> "$BUN_MARKER"\n'
-        "cwd=''\n"
-        "previous=''\n"
-        'for argument in "$@"; do\n'
-        '  if [ "$previous" = "--cwd" ]; then cwd="$argument"; fi\n'
-        '  previous="$argument"\n'
-        'done\n'
-        'mkdir -p "$cwd/node_modules/solid-js"\n',
+    script = bindir / "fake_bun.py"
+    script.write_text(
+        "import json\n"
+        "import os\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "\n"
+        "arguments = sys.argv[1:]\n"
+        "with open(os.environ['BUN_MARKER'], 'a', encoding='utf-8') as handle:\n"
+        "    handle.write(json.dumps(arguments) + '\\n')\n"
+        "cwd = None\n"
+        "for index, argument in enumerate(arguments):\n"
+        "    if argument == '--cwd' and index + 1 < len(arguments):\n"
+        "        cwd = arguments[index + 1]\n"
+        "if cwd is None:\n"
+        "    raise SystemExit('fake bun requires --cwd')\n"
+        f"(Path(cwd) / 'node_modules' / {cli.PLUGIN_RUNTIME_PEER!r}).mkdir(\n"
+        "    parents=True, exist_ok=True\n"
+        ")\n",
         encoding="utf-8",
     )
-    executable.chmod(0o755)
+    if os.name == "nt":
+        executable = bindir / "bun.cmd"
+        executable.write_text(
+            f'@echo off\n"{sys.executable}" "{script}" %*\n',
+            encoding="utf-8",
+        )
+    else:
+        executable = bindir / "bun"
+        executable.write_text(
+            f"#!/usr/bin/env python3\n{script.read_text(encoding='utf-8')}",
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.setenv("BUN_MARKER", str(marker))
     return executable, marker
@@ -539,6 +563,14 @@ def _snapshot(path: Path) -> dict[str, bytes | None]:
             child.read_bytes() if child.is_file() else None
         )
     return result
+
+
+def _dry_run_json(out: str, heading: str) -> dict[str, object]:
+    """Read the JSON printed after one ``would write`` dry-run heading."""
+    marker = f"would write {heading}:\n"
+    payload = out.split(marker, 1)[1].lstrip()
+    document, _ = json.JSONDecoder().raw_decode(payload)
+    return document
 
 
 def test_dry_run_never_calls_the_plugin_installer(
@@ -694,13 +726,16 @@ def test_dry_run_uses_a_bundled_copy_that_already_has_peers(
     plugin = _bundled_plugin(tmp_path / "wheel")
     (plugin / "node_modules" / cli.PLUGIN_RUNTIME_PEER).mkdir(parents=True)
     monkeypatch.setattr(cli, "__file__", str(plugin.parent / "cli.py"))
-    _isolated_paths(tmp_path, monkeypatch)
+    _, xdg, _ = _isolated_paths(tmp_path, monkeypatch)
 
     resolved, note = cli._plan_plugin(None)
     assert resolved == plugin
     assert note is None
     assert main(setup_args(tmp_path / "config.json", write_prices(tmp_path), "--dry-run")) == 0
-    assert str(plugin) in capsys.readouterr().out
+    cli_document = _dry_run_json(
+        capsys.readouterr().out, str(xdg / "opencode" / "cli.json")
+    )
+    assert plugin in [Path(entry) for entry in cli_document["plugins"]]
 
 
 def test_dry_run_uses_a_source_checkout_without_rewriting_it(
@@ -740,7 +775,7 @@ def test_dry_run_still_supports_an_explicit_plugin_path(
     chosen = tmp_path / "chosen-plugin"
     (chosen / "node_modules" / cli.PLUGIN_RUNTIME_PEER).mkdir(parents=True)
     (chosen / "tui.tsx").write_text("export default {}\n", encoding="utf-8")
-    _isolated_paths(tmp_path, monkeypatch)
+    _, xdg, _ = _isolated_paths(tmp_path, monkeypatch)
 
     assert (
         main(
@@ -755,7 +790,8 @@ def test_dry_run_still_supports_an_explicit_plugin_path(
         == 0
     )
     out = capsys.readouterr().out
-    assert f'"plugins": [\n    "{chosen}"' in out
+    cli_document = _dry_run_json(out, str(xdg / "opencode" / "cli.json"))
+    assert chosen in [Path(entry) for entry in cli_document["plugins"]]
 
 
 def test_a_normal_setup_still_prepares_and_registers_the_bundled_plugin(
@@ -774,6 +810,13 @@ def test_a_normal_setup_still_prepares_and_registers_the_bundled_plugin(
     assert (staged / "node_modules" / cli.PLUGIN_RUNTIME_PEER).is_dir()
     assert json.loads((xdg / "opencode" / "cli.json").read_text())["plugins"] == [str(staged)]
     assert marker.exists(), "normal setup is still expected to run Bun"
+    calls = [json.loads(line) for line in marker.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    install, frozen, cwd_flag, staging_path = calls[0]
+    assert [install, frozen, cwd_flag] == ["install", "--frozen-lockfile", "--cwd"]
+    staging = Path(staging_path)
+    assert staging.parent == staged.parent
+    assert staging.name.startswith(f".{staged.name}-staging-")
     assert "installed the plugin's runtime dependencies" in capsys.readouterr().err
 
 

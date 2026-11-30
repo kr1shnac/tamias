@@ -14,7 +14,9 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,90 @@ def _job_block(text: str, name: str) -> str:
     return text[start:].split("\n  publish:", 1)[0] if name != "publish" else text[start:]
 
 
+def _msys_path(path: Path) -> str:
+    """A Windows path expressed the way Git Bash expects it."""
+    resolved = path.resolve()
+    raw = str(resolved)
+    if os.name != "nt":
+        return raw
+    drive, tail = os.path.splitdrive(raw)
+    if len(drive) == 2 and drive[1] == ":":
+        return f"/{drive[0].lower()}{tail.replace(os.sep, '/')}"
+    if tail.startswith("\\\\"):
+        parts = [part for part in tail.split(os.sep) if part]
+        if len(parts) >= 2:
+            remainder = "/" + "/".join(parts[2:]) if len(parts) > 2 else ""
+            return f"//{parts[0]}/{parts[1]}{remainder}"
+    return tail.replace(os.sep, "/")
+
+
+def _bash_executable() -> str:
+    """Find the real Git Bash, not Windows' WSL ``bash.exe`` shim."""
+    if os.name != "nt":
+        found = shutil.which("bash")
+        assert found is not None, "bash is required to exercise the workflow guards"
+        return found
+    roots: list[Path] = []
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(variable)
+        if base:
+            roots.append(Path(base) / "Git")
+    git = shutil.which("git")
+    if git:
+        git_path = Path(git).resolve()
+        roots.extend((git_path.parent.parent, git_path.parent.parent.parent))
+    seen: set[str] = set()
+    for root in roots:
+        for relative in ("bin/bash.exe", "usr/bin/bash.exe"):
+            candidate = root / relative
+            key = str(candidate).lower()
+            if key not in seen and candidate.is_file():
+                seen.add(key)
+                return str(candidate)
+    raise AssertionError("Git Bash was not found; Windows CI must provide it")
+
+
+def _bash_environment(env: dict[str, str]) -> dict[str, str]:
+    """Make inherited Windows paths usable inside Git Bash."""
+    result = dict(env)
+    if os.name != "nt":
+        return result
+    entries = [entry for entry in result.get("PATH", "").split(os.pathsep) if entry]
+    result["PATH"] = ":".join(_msys_path(Path(entry)) for entry in entries)
+    if result.get("RUNNER_TEMP"):
+        result["RUNNER_TEMP"] = _msys_path(Path(result["RUNNER_TEMP"]))
+    # Either variable can stop MSYS from handing POSIX arguments to python.exe.
+    result.pop("MSYS_NO_PATHCONV", None)
+    result.pop("MSYS2_ARG_CONV_EXCL", None)
+    return result
+
+
+def _install_fake_python3(bindir: Path) -> None:
+    """Windows has no reliable ``python3`` on PATH; route it to this test."""
+    shim = bindir / "python3"
+    shim.write_text(
+        f'#!/bin/sh\nexec "{_msys_path(Path(sys.executable))}" "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+
+
+def _run_bash(
+    script: Path,
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [_bash_executable(), _msys_path(script)],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_bash_environment(env if env is not None else os.environ.copy()),
+    )
+
+
 def _successful_runs(
     *,
     head_sha: str = SHA,
@@ -162,6 +248,8 @@ esac
         encoding="utf-8",
     )
     fake_gh.chmod(0o755)
+    if os.name == "nt":
+        _install_fake_python3(bindir)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.setenv("FAKE_RUNS", json.dumps(runs))
     monkeypatch.setenv("FAKE_JOBS", json.dumps(jobs))
@@ -181,13 +269,7 @@ esac
         encoding="utf-8",
     )
     guard.chmod(0o755)
-    return subprocess.run(
-        ["bash", str(guard)],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=os.environ.copy(),
-    )
+    return _run_bash(guard)
 
 
 def test_publication_is_dispatch_only_with_explicit_inputs() -> None:
@@ -392,14 +474,7 @@ def test_hash_gate_moves_the_manifest_out_of_the_publish_directory(
         encoding="utf-8",
     )
     script.chmod(0o755)
-    result = subprocess.run(
-        ["bash", str(script)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-        env=os.environ.copy(),
-    )
+    result = _run_bash(script, cwd=tmp_path)
 
     assert result.returncode == 0, result.stderr
     assert sorted(path.name for path in dist.iterdir()) == sorted(files)
@@ -433,14 +508,7 @@ def test_hash_gate_rejects_a_corrupted_distribution(
         encoding="utf-8",
     )
     script.chmod(0o755)
-    result = subprocess.run(
-        ["bash", str(script)],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-        env=os.environ.copy(),
-    )
+    result = _run_bash(script, cwd=tmp_path)
 
     assert result.returncode != 0
     assert (dist / "SHA256SUMS.txt").exists()

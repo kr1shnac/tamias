@@ -525,7 +525,14 @@ def test_the_popup_and_the_reference_agree_on_every_case(tmp_path: Path) -> None
     rows_path.write_text(json.dumps(payload), encoding="utf-8")
     out_path = tmp_path / "out.json"
     script = tmp_path / "probe.ts"
-    script.write_text(_PROBE.format(plugin=PLUGIN, rows=rows_path, out=out_path), encoding="utf-8")
+    script.write_text(
+        _PROBE.format(
+            plugin_literal=json.dumps(str(PLUGIN)),
+            rows_literal=json.dumps(str(rows_path)),
+            out_literal=json.dumps(str(out_path)),
+        ),
+        encoding="utf-8",
+    )
 
     completed = subprocess.run(  # noqa: S603 - test-local paths only
         ["bun", "run", str(script)], capture_output=True, text=True, timeout=300, check=False
@@ -781,7 +788,14 @@ def test_fuzzed_rows_agree_across_all_three_implementations(tmp_path: Path) -> N
     rows_path.write_text(json.dumps(payload), encoding="utf-8")
     out_path = tmp_path / "fuzz-out.json"
     script = tmp_path / "fuzz.ts"
-    script.write_text(_PROBE.format(plugin=PLUGIN, rows=rows_path, out=out_path), encoding="utf-8")
+    script.write_text(
+        _PROBE.format(
+            plugin_literal=json.dumps(str(PLUGIN)),
+            rows_literal=json.dumps(str(rows_path)),
+            out_literal=json.dumps(str(out_path)),
+        ),
+        encoding="utf-8",
+    )
     completed = subprocess.run(  # noqa: S603 - test-local paths only
         ["bun", "run", str(script)], capture_output=True, text=True, timeout=300, check=False
     )
@@ -901,7 +915,12 @@ def test_the_two_surfaces_render_every_amount_identically(tmp_path: Path) -> Non
     out = tmp_path / "money-out.json"
     script = tmp_path / "money.ts"
     script.write_text(
-        _MONEY_PROBE.format(plugin=PLUGIN, values=payload, out=out), encoding="utf-8"
+        _MONEY_PROBE.format(
+            plugin_literal=json.dumps(str(PLUGIN)),
+            values_literal=json.dumps(str(payload)),
+            out_literal=json.dumps(str(out)),
+        ),
+        encoding="utf-8",
     )
     completed = subprocess.run(  # noqa: S603 - test-local paths only
         ["bun", "run", str(script)], capture_output=True, text=True, timeout=120, check=False
@@ -949,18 +968,20 @@ def test_the_operator_overlay_wins_over_the_generated_sheet(tmp_path: Path) -> N
 _PROBE = """
 import {{ readFileSync, writeFileSync }} from "node:fs";
 import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
 
-const plugin = path.resolve("{plugin}");
-const {{ priceRow, summarizeRows }} = await import(path.join(plugin, "src/hooks/useTamiasData.ts"));
-const {{ parsePriceSheet }} = await import(path.join(plugin, "src/utils/priceSheet.ts"));
+const plugin = {plugin_literal};
+const moduleUrl = (relative) => pathToFileURL(path.join(plugin, relative)).href;
+const {{ priceRow, summarizeRows }} = await import(moduleUrl("src/hooks/useTamiasData.ts"));
+const {{ parsePriceSheet }} = await import(moduleUrl("src/utils/priceSheet.ts"));
 
-const fixture = JSON.parse(readFileSync("{rows}", "utf-8"));
+const fixture = JSON.parse(readFileSync({rows_literal}, "utf-8"));
 const sheet = parsePriceSheet(fixture.sheet);
 const rows = fixture.rows.map((raw) => priceRow(raw, sheet));
 const summary = summarizeRows(rows);
 
 writeFileSync(
-  "{out}",
+  {out_literal},
   JSON.stringify({{
     rows: rows.map((row) => ({{
       actual: row.actual,
@@ -981,8 +1002,10 @@ writeFileSync(
 _MONEY_PROBE = """
 import {{ readFileSync, writeFileSync }} from "node:fs";
 import path from "node:path";
+import {{ pathToFileURL }} from "node:url";
 
-const {{ money }} = await import(path.join(path.resolve("{plugin}"), "src/utils/format.ts"));
-const values = JSON.parse(readFileSync("{values}", "utf-8"));
-writeFileSync("{out}", JSON.stringify(values.map((value) => money(value))));
+const moduleUrl = pathToFileURL(path.join({plugin_literal}, "src/utils/format.ts")).href;
+const {{ money }} = await import(moduleUrl);
+const values = JSON.parse(readFileSync({values_literal}, "utf-8"));
+writeFileSync({out_literal}, JSON.stringify(values.map((value) => money(value))));
 """

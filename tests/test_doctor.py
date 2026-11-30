@@ -36,7 +36,11 @@ def _refuses(*_: object, **__: object) -> _Response:
 @pytest.fixture(autouse=True)
 def _isolated_home(tmp_path: Path, monkeypatch) -> None:
     """No test may pick up the developer's real ~/.tamias files."""
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    # Path.home() honours USERPROFILE before HOME on Windows.  Isolate both so
+    # no test can read the runner's real ~/.tamias files on any platform.
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("TAMIAS_PROVIDERS", raising=False)
     monkeypatch.delenv("TAMIAS_REGISTRY", raising=False)
 
