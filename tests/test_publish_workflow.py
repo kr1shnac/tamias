@@ -463,7 +463,7 @@ def test_hash_gate_moves_the_manifest_out_of_the_publish_directory(
     ]
     for name, content in files.items():
         (dist / name).write_bytes(content)
-    (dist / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8")
+    (dist / "SHA256SUMS.txt").write_text("".join(lines), encoding="utf-8", newline="\n")
     monkeypatch.setenv("RUNNER_TEMP", str(runner))
 
     script = tmp_path / "hash.sh"
@@ -495,7 +495,9 @@ def test_hash_gate_rejects_a_corrupted_distribution(
     (dist / "tamias-2.0.0.tar.gz").write_bytes(b"sdist")
     digest = hashlib.sha256(b"good").hexdigest()
     (dist / "SHA256SUMS.txt").write_text(
-        f"{digest}  {name}\n{digest}  tamias-2.0.0.tar.gz\n", encoding="utf-8"
+        f"{digest}  {name}\n{digest}  tamias-2.0.0.tar.gz\n",
+        encoding="utf-8",
+        newline="\n",
     )
     (dist / name).write_bytes(b"tampered")
     monkeypatch.setenv("RUNNER_TEMP", str(runner))

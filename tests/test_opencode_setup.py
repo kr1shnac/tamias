@@ -8,7 +8,7 @@ something (JSONC comments) or cannot find the plugin.
 from __future__ import annotations
 
 import json
-import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -504,51 +504,35 @@ def _isolated_paths(
 def _fake_bun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path]:
-    """A fake Bun on PATH; its structured calls and installed peer are observable.
+    """Intercept Bun runs; structured calls and installed peers stay observable.
 
-    A shell script named ``bun`` is not discoverable via PATHEXT on Windows, so
-    that platform gets a ``bun.cmd`` wrapper around the same Python fixture.
+    A PATH shim is unreliable on Windows because Python's process launcher can
+    prefer a real ``bun.exe`` over an extensionless script or ``bun.cmd``.
+    Patching the module's ``subprocess.run`` exercises the same installer code
+    while making the interception deterministic on every platform.
     """
-    bindir = tmp_path / "fake-bin"
-    bindir.mkdir(exist_ok=True)
     marker = tmp_path / "bun-invocations"
-    script = bindir / "fake_bun.py"
-    script.write_text(
-        "import json\n"
-        "import os\n"
-        "import sys\n"
-        "from pathlib import Path\n"
-        "\n"
-        "arguments = sys.argv[1:]\n"
-        "with open(os.environ['BUN_MARKER'], 'a', encoding='utf-8') as handle:\n"
-        "    handle.write(json.dumps(arguments) + '\\n')\n"
-        "cwd = None\n"
-        "for index, argument in enumerate(arguments):\n"
-        "    if argument == '--cwd' and index + 1 < len(arguments):\n"
-        "        cwd = arguments[index + 1]\n"
-        "if cwd is None:\n"
-        "    raise SystemExit('fake bun requires --cwd')\n"
-        f"(Path(cwd) / 'node_modules' / {cli.PLUGIN_RUNTIME_PEER!r}).mkdir(\n"
-        "    parents=True, exist_ok=True\n"
-        ")\n",
-        encoding="utf-8",
-    )
-    if os.name == "nt":
-        executable = bindir / "bun.cmd"
-        executable.write_text(
-            f'@echo off\n"{sys.executable}" "{script}" %*\n',
-            encoding="utf-8",
+    real_run = subprocess.run
+
+    def fake_run(command: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if not isinstance(command, (list, tuple)) or not command or command[0] != "bun":
+            return real_run(command, **kwargs)  # type: ignore[arg-type,return-value]
+        arguments = list(command[1:])
+        with marker.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(arguments) + "\n")
+        cwd = None
+        for index, argument in enumerate(arguments):
+            if argument == "--cwd" and index + 1 < len(arguments):
+                cwd = arguments[index + 1]
+        if cwd is None:
+            raise AssertionError("fake Bun requires --cwd")
+        (Path(cwd) / "node_modules" / cli.PLUGIN_RUNTIME_PEER).mkdir(
+            parents=True, exist_ok=True
         )
-    else:
-        executable = bindir / "bun"
-        executable.write_text(
-            f"#!/usr/bin/env python3\n{script.read_text(encoding='utf-8')}",
-            encoding="utf-8",
-        )
-        executable.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ.get("PATH", ""))
-    monkeypatch.setenv("BUN_MARKER", str(marker))
-    return executable, marker
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    return tmp_path / "fake-bin" / "bun", marker
 
 
 def _snapshot(path: Path) -> dict[str, bytes | None]:
