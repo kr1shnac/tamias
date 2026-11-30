@@ -115,4 +115,9 @@ sdist.
 - No automatic GitHub Release step: create releases explicitly after verifying
   the published distributions.
 
-Remote CI and actual publication remain outside local verification.
+Remote CI and actual publication remain outside local verification. For `2.0.0`
+they were verified separately after the local gate: canonical CI passed for the
+approved head, and [publication run 46425954969](https://github.com/kr1shnac/tamias/actions/runs/46425954969)
+published the validated artifacts to [PyPI](https://pypi.org/project/tamias/2.0.0/)
+with Trusted Publishing and verifiable attestations. That evidence is external to
+the local checks described here and does not extend their claims.

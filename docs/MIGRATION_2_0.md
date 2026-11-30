@@ -1,11 +1,14 @@
 # Migrating to Tamias 2.0.0
 
-**Audience:** operators upgrading from published `tamias==1.0.2`, or reviewing the
-earlier held tree that was prepared as `1.1.0`.
+**Audience:** operators upgrading from published `tamias==1.0.2` to published
+`tamias==2.0.0`, or reviewing the earlier held tree that was prepared as `1.1.0`.
 
-**Status:** release candidate. `2.0.0` has not been published, tagged or pushed.
-Local engineering validation is complete; remote CI has **NOT RUN**, publication
-has **NOT RUN**, and `2.0.0` is not yet available on PyPI.
+**Status:** published. `2.0.0` is available on
+[PyPI](https://pypi.org/project/tamias/2.0.0/) and tagged as
+[`v2.0.0`](https://github.com/kr1shnac/tamias/releases/tag/v2.0.0). Canonical CI
+and the [publication workflow](https://github.com/kr1shnac/tamias/actions/runs/46425954969)
+passed for the tagged release, and the PyPI distributions were verified against
+the validated artifacts.
 
 Tamias `2.0.0` relabels the earlier held engineering tree. That tree was
 correctly held as semver-inaccurate when it reported `1.1.0`: it contains six
@@ -330,7 +333,7 @@ project remote had no embedded credentials at the start of release preparation.
 
 1. Inventory every process that sets `$TAMIAS_AUTH_TOKEN_FILE`.
 2. Verify the path, ownership, permissions, UTF-8 encoding and trimmed content.
-3. Start the candidate in a non-production environment and confirm exit `0`.
+3. Start `2.0.0` in a non-production environment and confirm exit `0`.
 4. Deliberately break the path in a test and confirm exit `2` before relying on
    fail-closed behaviour.
 5. If no gateway auth is intended, remove the variable rather than pointing it
@@ -462,15 +465,18 @@ they do not prove that a manually altered ledger is safe.
   reported a 37.19% benchmark-derived historical expenditure reduction versus
   fixed GPT-5 Medium (95% CI 35.18%–39.24%), with a 1.66 percentage-point mean
   quality improvement and 102.77% relative quality retention. Those figures are
-  not measured Tamias gateway savings, provenance for this candidate's invoices,
+  not measured Tamias gateway savings, provenance for this release's invoices,
   or evidence of universal coding quality improvement.
 - It does not claim model-selection approval. The research policy remains
   separate from the public gateway; redistribution permissions and deployment
   suitability are unresolved.
 - It does not lower the original target of 10,000 unique held-out tasks.
-- It does not report remote CI as green. Remote CI has **NOT RUN**.
-- It does not execute publication. No commit, tag, push, GitHub release or PyPI
-  upload was performed while preparing this candidate.
+- It does not treat canonical CI as evidence of live provider compatibility;
+  CI and publication checks passed for the tagged release, but they verify the
+  repository gate and distribution provenance, not production outcomes.
+- It does not claim that publication itself confers savings or compatibility;
+  the tag, GitHub release and PyPI distributions were verified separately from
+  the research evidence described above.
 
 Local gate evidence and research evidence boundaries are retained in the
 internal review record and are not part of this public tree.

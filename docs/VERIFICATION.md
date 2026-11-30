@@ -664,11 +664,12 @@ is `0.1.0a3`.
 | Live provider behavior | Partly verified | CI uses offline/injected transports only. Live runs: OpenRouter + NVIDIA on 2026-10-04 and 2026-11-04, direct NVIDIA capabilities and a 200 request on 2026-11-06, OpenCode Zen on 2026-10-30 (routing only; it answered 429 without a key), and the paid A/B on 2026-11-09 |
 | Package build | CI-gated | Build, `twine check`, and a fresh-venv wheel smoke run in GitHub Actions; the wheel carries `tamias/plugin` and CI fails if it does not |
 | Publish | Verified | `v1.0.2` published through Trusted Publishing (OIDC) on 2026-11-08. The PyPI wheel and sdist are byte-identical to the local build (matching SHA-256), and a clean Python 3.14 venv installed the wheel and ran `tamias 1.0.2`; `0.1.0a8` was the prior artifact |
+| Publish `2.0.0` | Verified | [Publication run 46425954969](https://github.com/kr1shnac/tamias/actions/runs/46425954969) succeeded from the exact `v2.0.0` tag. The PyPI wheel and sdist are byte-identical to the validated `validated-distributions` artifact and match the PyPI digests: `c9522ca9bbcfeb892534a6f1e880a345494a150a8a5371a1938ec6182865876f` (wheel) and `ea06f22c5494b82884c7617b58c8f08ceab054a6aa54598594cf9a81af39f0c6` (sdist). `pypi-attestations verify pypi --repository https://github.com/kr1shnac/tamias` passed for both. A clean Python 3.14 venv installed `tamias==2.0.0` from PyPI, printed `tamias 2.0.0` and ran `tamias demo` offline. All 13 bundled `tamias/plugin` files match the tagged source tree byte-for-byte |
 
 The `v1.0.2` CI run failed only in the plugin job: `scripts/verify.ts` created
 its fixture under a hardcoded temporary checkout path, which did not exist on a
 fresh runner. The harness now uses `os.tmpdir()`; all 56 plugin checks passed for
-the accepted release-candidate run.
+the accepted 2.0.0 release run.
 That change is test infrastructure only and is not part of the published
 artifacts.
 
