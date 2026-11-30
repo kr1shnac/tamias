@@ -61,9 +61,12 @@ A repository admin must configure all of the following in GitHub settings:
 2. **Deployment branches and tags** for the environment restricted to the
    default branch (`master`), because `workflow_dispatch` runs from the default
    branch even when the build checks out the release commit.
-3. **Branch protection** on the default branch requiring review and the CI
-   checks, so the workflow used to authorize publication cannot be changed
-   unreviewed. Consider a `CODEOWNERS` rule for `.github/workflows/`.
+3. **Branch protection** on the default branch requiring a pull request and the
+   CI checks, so the workflow used to authorize publication cannot be changed
+   unreviewed. Under the single-maintainer policy there is no second approver,
+   so the required approving-review count is zero; the mandatory human gate is
+   the `pypi` environment approval. Consider a `CODEOWNERS` rule for
+   `.github/workflows/`.
 4. **Tag protection** for `v*`, so only maintainers can create or move the
    release tag that the workflow verifies.
 5. **Required status checks** on the default branch for every mandatory CI job
