@@ -23,6 +23,7 @@ from mock_upstream import StreamingASGITransport
 
 from tamias import proxy
 from tamias.keys import KeyStore
+from tamias.limits import LimitLedger
 from tamias.pricing import ModelPrice, PriceSheet
 from tamias.registry import ModelInfo, Registry, parse_registry
 from tamias.router import RouterConfig, applied_target
@@ -136,29 +137,32 @@ def upstream(sent: list[dict[str, Any]]) -> FastAPI:
 
 def registry(*entries: ModelInfo) -> Registry:
     """A Registry built through the real parser, so the fixture cannot drift."""
-    return parse_registry(
-        {
-            "models": [
-                {
-                    "id": entry.id,
-                    "provider": entry.provider,
-                    "context_window": entry.context_window,
-                    "tools": entry.tools,
-                    "reasoning": entry.reasoning,
-                    "efforts": list(entry.efforts),
-                }
-                for entry in entries
-            ]
+    models: list[dict[str, Any]] = []
+    for entry in entries:
+        raw: dict[str, Any] = {
+            "id": entry.id,
+            "provider": entry.provider,
+            "context_window": entry.context_window,
+            "tools": entry.tools,
+            "reasoning": entry.reasoning,
+            "efforts": list(entry.efforts),
         }
+        if entry.quality is not None:
+            raw["quality"] = entry.quality
+        models.append(raw)
+    return parse_registry({"models": models})
+
+
+def cheap_with_tools(*, quality: float | None = None) -> ModelInfo:
+    return ModelInfo(
+        id=CHEAP, provider="test", context_window=8192, tools=True, quality=quality
     )
 
 
-def cheap_with_tools() -> ModelInfo:
-    return ModelInfo(id=CHEAP, provider="test", context_window=8192, tools=True)
-
-
-def strong_with_tools() -> ModelInfo:
-    return ModelInfo(id=STRONG, provider="test", context_window=8192, tools=True)
+def strong_with_tools(*, quality: float | None = None) -> ModelInfo:
+    return ModelInfo(
+        id=STRONG, provider="test", context_window=8192, tools=True, quality=quality
+    )
 
 
 def config(**extra: Any) -> RouterConfig:
@@ -326,6 +330,79 @@ async def test_the_pin_header_is_not_forwarded_upstream(
     assert proxy.PIN_HEADER not in seen
 
 
+async def test_a_pinned_request_returns_the_refusal_instead_of_failing_over(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """The caller pinned the model; a 429 on it is the answer, not a hint.
+
+    Failover would silently replace the step the caller said only that model
+    could do.  The refusal is returned unchanged and still remembered.
+    """
+    ledger = LimitLedger(":memory:")
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(), strong_with_tools()),
+        limits=ledger,
+    )
+
+    response = await post(app, planning_body_of(STRONG), **{proxy.PIN_HEADER: "1"})
+
+    assert response.status_code == 429
+    assert response.json()["error"]["message"] == "rate limited"
+    assert [body["model"] for body in sent] == [STRONG]
+    assert store.last["status"] == "429"
+    # No provider catalogue in this fixture, so the legacy single upstream is
+    # keyed by the empty provider name -- the same key the request used.
+    assert ledger.is_limited("", STRONG, wire="chat")
+
+
+async def test_a_pinned_stream_is_not_failed_over_before_its_first_byte(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A pin is hard on the streaming path too, where the retry is cheaper."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(), strong_with_tools()),
+    )
+    raw = json.dumps(
+        {
+            "model": STRONG,
+            "stream": True,
+            "messages": [{"role": "user", "content": "plan the work"}],
+        }
+    ).encode()
+
+    response = await post(app, raw, **{proxy.PIN_HEADER: "1"})
+
+    assert response.status_code == 429
+    assert [body["model"] for body in sent] == [STRONG]
+
+
+async def test_a_pinned_request_runs_even_when_the_ledger_says_cooling(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """The pin also outranks rule 0: the caller's choice is not the router's."""
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(), strong_with_tools()),
+        limits=ledger,
+    )
+
+    response = await post(app, body_of(STRONG), **{proxy.PIN_HEADER: "1"})
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG]
+    assert store.last["decision"].reason == "pinned by client: kept gpt-strong"
+
+
 async def test_an_unrecognised_pin_value_is_ignored(
     upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
 ) -> None:
@@ -334,6 +411,134 @@ async def test_an_unrecognised_pin_value_is_ignored(
     await post(app, body_of(STRONG), **{proxy.PIN_HEADER: "maybe"})
 
     assert [body["model"] for body in sent] == [CHEAP], "a stray value must not pin"
+
+
+# ----------------------------------------------------------- the quality floor ---
+
+
+async def test_failover_does_not_go_below_the_requested_quality_floor(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A weaker model is not a failover; the caller gets the real refusal."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 429
+    assert [body["model"] for body in sent] == [STRONG]
+
+
+async def test_allow_below_floor_restores_the_weaker_failover(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """The old fallback survives, but only behind an explicit opt-in."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        router_config=RouterConfig(
+            cheap_model=CHEAP, min_gap=0, allow_below_floor=True
+        ),
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG, CHEAP]
+
+
+async def test_a_model_with_no_known_quality_gets_no_failover(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """No floor can be held for a model the registry does not know."""
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        capabilities=registry(cheap_with_tools(quality=40.0)),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 429
+    assert [body["model"] for body in sent] == [STRONG]
+
+
+async def test_allow_below_floor_also_covers_an_unknown_quality_model(
+    store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    app = build_app(
+        refusing_upstream(sent),
+        store,
+        sheet,
+        router_config=RouterConfig(
+            cheap_model=CHEAP, min_gap=0, allow_below_floor=True
+        ),
+        capabilities=registry(cheap_with_tools(quality=40.0)),
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG, CHEAP]
+
+
+async def test_a_limited_model_stays_put_rather_than_degrading(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A cooldown is advisory when the only alternative is below the floor."""
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+        limits=ledger,
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG]
+    assert "limited and no alternative" in store.last["decision"].reason
+
+
+async def test_allow_below_floor_restores_the_pre_flight_substitution(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        router_config=RouterConfig(
+            cheap_model=CHEAP, min_gap=0, allow_below_floor=True
+        ),
+        capabilities=registry(
+            strong_with_tools(quality=80.0), cheap_with_tools(quality=40.0)
+        ),
+        limits=ledger,
+    )
+
+    response = await post(app, planning_body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [CHEAP]
+    assert store.last["decision"].action == "SWITCH"
 
 
 # ------------------------------------------------------- applied_target (pure) ---
@@ -442,6 +647,39 @@ async def test_shadow_mode_still_forwards_the_requested_model(
     assert store.last["decision"].action == "SWITCH"
     assert store.last["decision"].persisted_only is True
     assert store.last["model_used"] == STRONG
+
+
+async def test_shadow_mode_keeps_a_cooling_model_instead_of_substituting(
+    upstream: FastAPI, store: FakeStore, sheet: PriceSheet, sent: list[dict[str, Any]]
+) -> None:
+    """A pre-flight cooldown is a routing decision, and shadow applies none.
+
+    The incident: a Messages 404 cooled the model on chat, and shadow then
+    silently answered chat on the cheap model.  Shadow records the availability
+    switch; it must not act on it.
+    """
+    ledger = LimitLedger(":memory:")
+    ledger.record("", STRONG, 429, retry_after=600)
+    app = build_app(
+        upstream,
+        store,
+        sheet,
+        mode="shadow",
+        capabilities=registry(
+            cheap_with_tools(quality=50.0), strong_with_tools(quality=50.0)
+        ),
+        limits=ledger,
+    )
+
+    response = await post(app, body_of(STRONG))
+
+    assert response.status_code == 200
+    assert [body["model"] for body in sent] == [STRONG]
+    assert store.last["model_requested"] == STRONG
+    assert store.last["model_used"] == STRONG
+    assert store.last["decision"].action == "SWITCH"
+    assert "requested model limited" in store.last["decision"].reason
+    assert store.last["decision"].persisted_only is True
 
 
 async def test_a_switch_the_callers_key_forbids_is_suppressed_not_refused(

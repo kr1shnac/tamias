@@ -82,13 +82,23 @@ def test_install_writes_a_systemd_user_unit(
     assert f"--prices {paths['prices'].resolve()}" in text
     assert f"--registry {paths['registry'].resolve()}" in text
     assert "--router-mode active" in text
-    assert "--min-gap 0" in text
+    assert "--min-gap" not in text, "the installer must not pin a gap the operator did not choose"
     assert "--cheap-model free-a,free-b" in text
     assert "Restart=on-failure" in text
 
     out = capsys.readouterr().out
     assert f"wrote {target}" in out
     assert "systemctl --user enable --now tamias.service" in out
+
+
+def test_install_passes_min_gap_only_when_the_operator_gives_one(
+    paths: dict[str, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(install_args(paths, "--min-gap", "7")) == 0
+
+    text = (paths["config"] / UNIT).read_text(encoding="utf-8")
+    assert "--min-gap 7" in text
+    capsys.readouterr()
 
 
 def test_install_can_route_across_a_provider_catalogue(

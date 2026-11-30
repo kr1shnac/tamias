@@ -13,6 +13,7 @@ and no real credential exists.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import Any
 
 import httpx
@@ -95,9 +96,19 @@ def registry() -> Registry:
     return Registry(
         {
             MODEL_A: ModelInfo(
-                id=MODEL_A, provider="openrouter", context_window=1_000_000, tools=True
+                id=MODEL_A,
+                provider="openrouter",
+                context_window=1_000_000,
+                tools=True,
+                quality=60.0,
             ),
-            MODEL_B: ModelInfo(id=MODEL_B, provider="nvidia", context_window=128_000, tools=True),
+            MODEL_B: ModelInfo(
+                id=MODEL_B,
+                provider="nvidia",
+                context_window=128_000,
+                tools=True,
+                quality=60.0,
+            ),
         }
     )
 
@@ -196,6 +207,12 @@ async def post(app: Any, model: str, **body: Any) -> httpx.Response:
         )
 
 
+async def get(app: Any, path: str = "/v1/models") -> httpx.Response:
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://tamias.local") as client:
+        return await client.get(path)
+
+
 async def test_each_model_reaches_its_own_provider_with_its_own_key(recorder, ):
     store = FakeStore()
     app = build(recorder, store)
@@ -292,10 +309,12 @@ async def test_a_404_with_no_other_candidate_comes_back_as_a_404():
     assert len(recorder.requests) == 2, "one failover attempt, never a loop"
 
 
-async def test_the_learned_limit_is_remembered_for_the_next_request():
+async def test_a_limit_is_remembered_without_a_shadow_pre_switch():
     recorder = Recorder(fail={"openrouter.ai": 429})
     ledger = LimitLedger(":memory:")
     store = FakeStore()
+    # The default mode is shadow: a remembered limit is recorded, but it never
+    # pre-emptively rewrites the model before the upstream answers.
     app = build(recorder, store, limits=ledger)
 
     await post(app, MODEL_A)
@@ -304,10 +323,18 @@ async def test_the_learned_limit_is_remembered_for_the_next_request():
     before = len(recorder.requests)
     await post(app, MODEL_A)
 
-    # The retry already used NVIDIA once; the next request must not touch the
-    # limited provider at all.
+    # Shadow still asks the requested provider first; only the refusal that
+    # follows can move the request to NVIDIA.  The swap that lands in the log
+    # is an availability failover, not the pre-flight decision the incident
+    # used to apply in shadow mode.
     later = recorder.requests[before:]
-    assert [request.url.host for request in later] == ["integrate.api.nvidia.com"]
+    assert [request.url.host for request in later] == [
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+    ]
+    assert json.loads(later[0].content)["model"] == MODEL_A
+    assert store.last["model_requested"] == MODEL_A
+    assert store.last["decision"].availability is True
 
 
 async def test_the_limits_endpoint_reports_providers_and_cooldowns_without_secrets():
@@ -328,6 +355,126 @@ async def test_the_limits_endpoint_reports_providers_and_cooldowns_without_secre
     assert document["cooling_down"][0]["model"] == MODEL_A
     assert document["cooling_down"][0]["remaining_seconds"] > 0
     assert "openrouter-secret" not in json.dumps(document)
+
+
+async def test_the_models_endpoint_lists_the_configured_registry(recorder):
+    store = FakeStore()
+    app = build(recorder, store)
+
+    response = await get(app)
+
+    assert response.status_code == 200
+    document = response.json()
+    assert document["object"] == "list"
+    assert {entry["id"]: entry["owned_by"] for entry in document["data"]} == {
+        MODEL_A: "openrouter",
+        MODEL_B: "nvidia",
+    }
+    assert all(entry["object"] == "model" for entry in document["data"])
+    assert recorder.requests == []
+
+
+async def test_the_models_endpoint_names_no_credential_url_or_price(recorder):
+    app = build(recorder, FakeStore())
+
+    text = (await get(app)).text
+
+    for forbidden in (
+        "openrouter-secret",
+        "nvidia-secret",
+        "https://",
+        "openrouter.ai",
+        "integrate.api.nvidia.com",
+        "base_url",
+        "price",
+        "token",
+        "key",
+        "secret",
+    ):
+        assert forbidden not in text
+
+
+async def test_the_models_endpoint_omits_an_unconfigured_providers_models():
+    recorder = Recorder()
+    catalogue_without_nvidia_credential = ProviderCatalogue(
+        providers={
+            PROVIDER_A.name: PROVIDER_A,
+            PROVIDER_B.name: replace(PROVIDER_B, key_source=""),
+        },
+        credentials={PROVIDER_A.name: Credential("openrouter-secret")},
+    )
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        FakeStore(),
+        sheet(),
+        "shadow",
+        registry=registry(),
+        providers=catalogue_without_nvidia_credential,
+        limits=LimitLedger(":memory:"),
+        transport=httpx.MockTransport(recorder),
+    )
+
+    document = (await get(app)).json()
+
+    # NVIDIA's key is missing, so its model is not offered even though the
+    # registry declares it.
+    assert [entry["id"] for entry in document["data"]] == [MODEL_A]
+
+
+async def test_the_models_endpoint_writes_no_ledger_row():
+    store = FakeStore()
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        store,
+        sheet(),
+        "shadow",
+        registry=registry(),
+        providers=catalogue(),
+        limits=LimitLedger(":memory:"),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"ok": True})),
+    )
+
+    # The catch-all still logs one count-only row, which is what makes the
+    # assertion below about *this* route meaningful.
+    await get(app, "/v1/anything")
+    assert len(store.rows) == 1
+
+    await get(app)
+
+    assert len(store.rows) == 1
+
+
+async def test_a_single_upstream_still_answers_models_from_the_upstream():
+    """No provider catalogue means the legacy relay, unchanged: the upstream's
+    own answer is passed through verbatim.  A local list here would hide the
+    upstream's models from a client that expects them.
+    """
+    seen: list[httpx.Request] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"id": "upstream-model", "object": "model", "owned_by": "upstream"}],
+            },
+        )
+
+    app = proxy.create_app(
+        UPSTREAM_URL,
+        FakeStore(),
+        sheet(),
+        "shadow",
+        registry=registry(),
+        transport=httpx.MockTransport(responder),
+    )
+
+    response = await get(app)
+
+    assert response.status_code == 200
+    assert response.json()["data"][0]["id"] == "upstream-model"
+    assert [request.url.path for request in seen] == ["/v1/models"]
 
 
 async def test_a_published_request_quota_reaches_the_limits_endpoint():
@@ -493,7 +640,11 @@ BETTER = "better/model"
 
 
 def quality_app(
-    recorder: Recorder, store: FakeStore, qualities: dict[str, tuple[str, float, float]]
+    recorder: Recorder,
+    store: FakeStore,
+    qualities: dict[str, tuple[str, float, float]],
+    *,
+    allow_below_floor: bool = False,
 ) -> Any:
     """An app whose models are only distinguished by provider, quality and price."""
     registry_ = Registry(
@@ -520,6 +671,7 @@ def quality_app(
         store,
         prices,
         "shadow",
+        config=RouterConfig(allow_below_floor=allow_below_floor),
         registry=registry_,
         providers=catalogue(),
         limits=LimitLedger(":memory:"),
@@ -559,11 +711,11 @@ async def test_a_retry_prefers_the_cheapest_model_at_least_as_capable_as_the_ref
     assert store.last["model_used"] == MID
 
 
-async def test_a_retry_with_no_equal_model_takes_the_strongest_survivor():
-    """When every survivor is weaker, the strongest one answers.
+async def test_a_retry_with_no_equal_model_returns_the_refusal():
+    """When every survivor is weaker, there is no failover.
 
-    A weaker answer beats a failed turn, so the retry still happens -- but it
-    is the best model left, not the cheapest.
+    A silent downgrade on a hard step is worse than the provider's own error,
+    so the caller sees the refusal unchanged.
     """
     recorder = Recorder(fail={"openrouter.ai": 429})
     store = FakeStore()
@@ -575,6 +727,27 @@ async def test_a_retry_with_no_equal_model_takes_the_strongest_survivor():
             WEAK: ("nvidia", 40.0, 0.0),
             MID: ("nvidia", 80.0, 0.5),
         },
+    )
+
+    response = await post(app, STRONG)
+
+    assert response.status_code == 429
+    assert [request.url.host for request in recorder.requests] == ["openrouter.ai"]
+
+
+async def test_allow_below_floor_takes_the_strongest_weaker_survivor():
+    """The old "weaker answer beats a failed turn" fallback is opt-in."""
+    recorder = Recorder(fail={"openrouter.ai": 429})
+    store = FakeStore()
+    app = quality_app(
+        recorder,
+        store,
+        {
+            STRONG: ("openrouter", 85.0, 10.0),
+            WEAK: ("nvidia", 40.0, 0.0),
+            MID: ("nvidia", 80.0, 0.5),
+        },
+        allow_below_floor=True,
     )
 
     response = await post(app, STRONG)

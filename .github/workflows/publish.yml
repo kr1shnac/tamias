@@ -1,54 +1,373 @@
 name: Publish
 
-# Publishes to PyPI via Trusted Publishing (OIDC) when a version tag is pushed.
-# Setup (once, by a maintainer):
-#   1. Add a PyPI "pending publisher" for this repo, workflow "publish.yml",
-#      environment "pypi".
-#   2. Push a tag like v0.1.0a4. No API token or secret is stored in the repo.
+# Publication is explicit and maintainer-controlled. There is no workflow_run,
+# push, release or schedule trigger: a maintainer with write access dispatches
+# this workflow from the default branch with the exact reviewed tag and commit.
+#
+# The unprivileged build_and_verify job validates the dispatch ref, tag,
+# ancestry, workflow identity and CI provenance for the exact commit, rebuilds
+# and gates that source, then uploads only the validated distributions and their
+# SHA-256 manifest. The privileged publish job downloads that artifact from this
+# same workflow run, verifies the manifest, moves the manifest out of `dist`,
+# and publishes through the pinned PyPA action without checking out or executing
+# repository code.
+#
+# One-time maintainer setup: register a PyPI pending publisher for this repo,
+# workflow "publish.yml", environment "pypi"; protect that environment with
+# required reviewers. Publishing uses OIDC; no API token is stored in the repo.
 on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Exact release tag (vMAJOR.MINOR.PATCH)"
+        required: true
+        type: string
+      sha:
+        description: "Exact 40-character commit SHA approved for release"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  build_and_verify:
     runs-on: ubuntu-latest
+    # Read-only permissions. The Actions API is used to prove that CI jobs
+    # belong to the canonical ci.yml workflow run for the exact release commit.
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: python -m pip install build twine
-      - run: python -m build
-      - run: twine check dist/*
-      - name: Refuse a tag that disagrees with the packaged version
+      - name: Reject dispatch from a non-default branch
+        env:
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          packaged="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
-          test "$tag" = "$packaged" || {
-            echo "tag $GITHUB_REF_NAME does not match packaged version $packaged" >&2
+          set -eu
+          test "$REF_TYPE" = "branch" || {
+            echo "release dispatch must originate from a branch" >&2
             exit 1
           }
-      - uses: actions/upload-artifact@v4
+          test "$REF" = "refs/heads/$DEFAULT_BRANCH" || {
+            echo "release dispatch must originate from $DEFAULT_BRANCH, got $REF" >&2
+            exit 1
+          }
+          echo "dispatch ref accepted: $REF"
+
+      - name: Validate explicit release inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -eu
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "tag must be an exact vMAJOR.MINOR.PATCH release tag" >&2
+            exit 1
+          fi
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "sha must be an exact lowercase 40-character commit SHA" >&2
+            exit 1
+          fi
+          echo "release inputs accepted: $TAG @ $SHA"
+
+      - name: Check out the approved commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: dist
-          path: dist/
+          ref: ${{ inputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag, ancestry, workflow identity and versions
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          git fetch --tags --force origin
+          git fetch --no-tags --force origin \
+            "refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          test "$(git rev-parse --verify HEAD)" = "$SHA"
+          tag_sha="$(git rev-parse --verify "refs/tags/$TAG^{commit}")"
+          test "$tag_sha" = "$SHA"
+          git merge-base --is-ancestor "$SHA" "refs/remotes/origin/$DEFAULT_BRANCH"
+          # Authorization code may not come from a tagged copy. Both workflow
+          # files must be identical to the reviewed default-branch versions.
+          git diff --quiet "refs/remotes/origin/$DEFAULT_BRANCH" -- \
+            .github/workflows/publish.yml .github/workflows/ci.yml
+
+          pyproject_version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          module_version="$(PYTHONPATH=src python3 -c 'import tamias; print(tamias.__version__)')"
+          plugin_version="$(python3 -c 'import json; print(json.load(open("tamias-opencode-plugin/package.json"))["version"])')"
+          test "$pyproject_version" = "${TAG#v}"
+          test "$module_version" = "$pyproject_version"
+          test "$plugin_version" = "0.3.1"
+          echo "verified $TAG -> $SHA (package $pyproject_version, plugin $plugin_version)"
+
+      - name: Require successful canonical CI workflow and gates for the release commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ inputs.sha }}
+          REPOSITORY: ${{ github.repository }}
+          CANONICAL_WORKFLOW: .github/workflows/ci.yml
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -eu
+          gh api "repos/$REPOSITORY/actions/workflows/ci.yml" > "$RUNNER_TEMP/ci-workflow.json"
+          workflow_id="$(python3 - "$CANONICAL_WORKFLOW" "$RUNNER_TEMP/ci-workflow.json" <<'PYWORKFLOW'
+          import json
+          import sys
+
+          canonical, path = sys.argv[1:]
+          with open(path, encoding="utf-8") as source:
+              workflow = json.load(source)
+          if workflow.get("path") != canonical:
+              raise SystemExit(f"workflow path {workflow.get('path')} is not {canonical}")
+          workflow_id = workflow.get("id")
+          if type(workflow_id) is not int or workflow_id <= 0:
+              raise SystemExit("invalid canonical workflow ID")
+          print(workflow_id)
+          PYWORKFLOW
+          )"
+          gh api "repos/$REPOSITORY/actions/workflows/$workflow_id/runs?head_sha=$SHA&status=success&event=push&per_page=100" \
+            > "$RUNNER_TEMP/ci-workflow-runs.json"
+          python3 - "$SHA" "$REPOSITORY" "$CANONICAL_WORKFLOW" "$workflow_id" "$DEFAULT_BRANCH" \
+            "$RUNNER_TEMP/ci-workflow-runs.json" "$RUNNER_TEMP/ci-run-id" <<'PY'
+          import json
+          import sys
+
+          sha, repository, canonical, workflow_id, default_branch, payload_path, run_id_path = sys.argv[1:]
+          payload = json.loads(open(payload_path, encoding="utf-8").read())
+          runs = payload.get("workflow_runs", [])
+          if int(payload.get("total_count", len(runs))) > len(runs):
+              raise SystemExit("workflow-runs response is paginated; narrow the gate")
+
+          candidates = []
+          for run in runs:
+              head_repository = (run.get("head_repository") or {}).get("full_name")
+              if (
+                  run.get("workflow_id") == int(workflow_id)
+                  and str(run.get("path") or "").split("@", 1)[0] == canonical
+                  and run.get("head_branch") == default_branch
+                  and run.get("head_sha") == sha
+                  and head_repository == repository
+                  and run.get("event") == "push"
+                  and run.get("status") == "completed"
+                  and run.get("conclusion") == "success"
+              ):
+                  candidates.append(run)
+          if not candidates:
+              raise SystemExit(f"no successful {canonical} push run for {sha}")
+
+          selected = max(
+              candidates,
+              key=lambda run: (
+                  str(run.get("run_started_at") or run.get("created_at") or ""),
+                  int(run.get("id") or 0),
+              ),
+          )
+          open(run_id_path, "w", encoding="utf-8").write(str(selected["id"]))
+          print(f"verified {canonical} run {selected['id']} for {sha}")
+          PY
+
+          run_id="$(cat "$RUNNER_TEMP/ci-run-id")"
+          gh api "repos/$REPOSITORY/actions/runs/$run_id/jobs?per_page=100" \
+            > "$RUNNER_TEMP/ci-jobs.json"
+          python3 - "$SHA" "$run_id" "$RUNNER_TEMP/ci-jobs.json" <<'PY'
+          import json
+          import sys
+
+          sha, run_id, payload_path = sys.argv[1:]
+          payload = json.loads(open(payload_path, encoding="utf-8").read())
+          jobs = payload.get("jobs", [])
+          if int(payload.get("total_count", len(jobs))) > len(jobs):
+              raise SystemExit("jobs response is paginated; narrow the gate")
+          required = [
+              "test (3.11)",
+              "test (3.12)",
+              "test (3.13)",
+              "test (3.14)",
+              "platform (macos-latest)",
+              "platform (windows-latest)",
+              "plugin",
+              "package",
+              "audit",
+              "smoke",
+          ]
+
+          observed: dict[str, list[dict[str, object]]] = {}
+          for job in jobs:
+              if job.get("head_sha") != sha or str(job.get("run_id")) != str(run_id):
+                  raise SystemExit(
+                      "job does not belong to CI run "
+                      f"{run_id} at {sha}: {job.get('name')}"
+                  )
+              observed.setdefault(str(job.get("name")), []).append(job)
+
+          missing = [name for name in required if not observed.get(name)]
+          if missing:
+              raise SystemExit("missing required CI gates: " + ", ".join(missing))
+          for name in required:
+              latest = max(
+                  observed[name],
+                  key=lambda job: str(job.get("started_at") or ""),
+              )
+              if (
+                  latest.get("status") != "completed"
+                  or latest.get("conclusion") != "success"
+              ):
+                  raise SystemExit(f"required gate {name} is not successful for {sha}")
+          print(f"verified {len(required)} CI gates in run {run_id} for {sha}")
+          PY
+
+      - name: Install frozen Bun dependencies before Python tests
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.3"
+
+      - name: Install frozen plugin dependencies
+        working-directory: tamias-opencode-plugin
+        run: bun install --frozen-lockfile
+
+      - name: Run the Python gate on the release source
+        run: |
+          set -eu
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[dev]'
+          python -m pytest -q
+          python -m pytest -q -p no:cacheprovider qa_regression
+          python -m ruff check src tests scripts examples
+
+      - name: Run the plugin gate on the release source
+        working-directory: tamias-opencode-plugin
+        run: |
+          set -eu
+          bun run typecheck
+          bun scripts/verify.ts
+
+      - name: Build and validate distributions
+        run: |
+          set -eu
+          python -m pip install build twine
+          rm -rf dist
+          python -m build
+          twine check dist/*
+          python - <<'PY'
+          import hashlib
+          import tarfile
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          sdists = sorted(Path("dist").glob("*.tar.gz"))
+          assert len(wheels) == 1, f"expected one wheel, got {len(wheels)}"
+          assert len(sdists) == 1, f"expected one sdist, got {len(sdists)}"
+
+          with ZipFile(wheels[0]) as archive:
+              names = set(archive.namelist())
+              required = {
+                  "tamias/plugin/tui.tsx",
+                  "tamias/plugin/package.json",
+                  "tamias/plugin/tsconfig.json",
+                  "tamias/plugin/src/views/TamiasPopup.tsx",
+                  "tamias/plugin/bun.lock",
+              }
+              missing = sorted(required - names)
+              assert not missing, "wheel is missing: " + ", ".join(missing)
+
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              names = archive.getnames()
+              assert any(
+                  name.endswith("/tamias-opencode-plugin/bun.lock") for name in names
+              )
+
+          expected = Path("tamias-opencode-plugin/bun.lock").read_bytes()
+          with ZipFile(wheels[0]) as archive:
+              assert archive.read("tamias/plugin/bun.lock") == expected
+          with tarfile.open(sdists[0], "r:gz") as archive:
+              members = [
+                  item for item in archive.getmembers()
+                  if item.name.endswith("/tamias-opencode-plugin/bun.lock")
+              ]
+              assert len(members) == 1, "sdist must carry exactly one bun.lock"
+              assert archive.extractfile(members[0]).read() == expected
+          print("bun.lock sha256", hashlib.sha256(expected).hexdigest(), "verified")
+          PY
+          cd dist
+          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+
+      - name: Install the built wheel in a clean virtualenv
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          python -m venv /tmp/tamias-publish-smoke
+          /tmp/tamias-publish-smoke/bin/python -m pip install --upgrade pip
+          /tmp/tamias-publish-smoke/bin/python -m pip install dist/*.whl
+          VERSION="${TAG#v}"
+          test "$(/tmp/tamias-publish-smoke/bin/tamias --version)" = "tamias $VERSION"
+          VERSION="$VERSION" /tmp/tamias-publish-smoke/bin/python - <<'PY'
+          import importlib.metadata
+          import os
+          from pathlib import Path
+
+          import tamias
+
+          plugin = Path(tamias.__file__).resolve().parent / "plugin"
+          assert (plugin / "bun.lock").is_file(), "installed wheel lost bun.lock"
+          assert importlib.metadata.version("tamias") == os.environ["VERSION"]
+          print("import", tamias.__file__)
+          print("metadata", importlib.metadata.version("tamias"))
+          print("installed plugin", plugin)
+          PY
+
+      - name: Upload validated distributions and manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: validated-distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
 
   publish:
-    needs: build
+    needs: build_and_verify
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/tamias
     permissions:
+      contents: read
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      # No run-id or github-token is supplied: download-artifact defaults to
+      # this workflow run, preserving same-run isolation without a cross-run
+      # token or an operator-supplied identifier.
+      - name: Download the artifact from this workflow run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+          name: validated-distributions
+          path: dist
+
+      - name: Verify artifact hashes and exclude the manifest from publication
+        run: |
+          set -eu
+          cd dist
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3
+          test "$(wc -l < SHA256SUMS.txt)" -eq 2
+          sha256sum --check SHA256SUMS.txt
+          mv SHA256SUMS.txt "$RUNNER_TEMP/tamias-publish-SHA256SUMS.txt"
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 2
+          test "$(find . -maxdepth 1 -type f ! -name '*.whl' ! -name '*.tar.gz' | wc -l)" -eq 0
+
+      - name: Publish with Trusted Publishing (OIDC)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist

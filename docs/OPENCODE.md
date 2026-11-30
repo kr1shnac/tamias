@@ -324,20 +324,28 @@ The host resolves a plugin's imports **next to the plugin directory**, so the
 bundled copy needs its peers (`solid-js`, `@opentui/core`, `@opentui/solid`)
 installed beside it; without them OpenCode 2.2.5 refuses the plugin with
 `Cannot find package 'solid-js'` and shows `1 plugin failed`. `setup` therefore
-copies the bundled plugin to `~/.tamias/plugin`, runs `bun install` there, and
-registers *that* path. It needs Bun on `PATH`; without it, setup says so and
-registers nothing rather than leaving a broken entry behind. A source checkout
-that already has `node_modules` (from `bun install`) is registered as-is and
-rewritten by nothing.
+validates the bundled files (including `bun.lock` as a regular file and `src` as
+a directory), stages them beside `~/.tamias/plugin`, runs
+`bun install --frozen-lockfile` there, and registers *that* path only after the
+install succeeds. The wheel and sdist carry the plugin's `bun.lock`, and
+`solid-js` is pinned to `^1.9.18` in both `package.json` and the lockfile, so an
+install cannot silently resolve the incompatible 2.x line. Activation uses two
+renames and is **not** strictly atomic: if the original is moved aside and
+activation then fails, the installer restores it or reports the backup location
+instead of deleting either copy. Setup needs Bun on `PATH`; without it, setup
+says so and registers nothing rather than leaving a broken entry behind. A source
+checkout that already has `node_modules` (from `bun install`) is registered
+as-is and rewritten by nothing.
 
 `/tamias` opens a `large`, centred dialog over the conversation. It shows nine
 lines: the live/log-only indicator, one savings bar, the request/switch/free
 counts with the cache share, the latest route and its reason, the eligible pool
 with refused gates, any provider quota the provider itself published, any
-cooling model, and a footer. The savings bar is **realised**: it counts
-only rows the proxy actually rewrote. In shadow mode nothing is rewritten, so
-the bar stays at zero and the header says `· shadow`; the hypothetical estimate
-lives in `/tamias-report`. `esc` closes it; the first open in a process shows a
+cooling model, and a footer. The savings bar is a **computed list-price
+estimate** over rows the proxy actually rewrote; it is not a provider invoice or
+a measured realised saving. In shadow mode nothing is rewritten, so the bar
+stays at zero and the header says `· shadow`; the counterfactual estimate also
+appears in `/tamias-report`. `esc` closes it; the first open in a process shows a
 one-line hint. It is not a full-screen route, and it needs no session context —
 the same pop-up works before the first chat turn. The plugin is TUI-only: the
 report command works without it.

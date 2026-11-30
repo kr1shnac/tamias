@@ -139,6 +139,13 @@ class RouterConfig:
     big_output_chars: int | None = None
     effort_policy: bool = False
     cheap_pool: tuple[str, ...] = ()
+    allow_below_floor: bool = False
+    """Opt in to a weaker replacement when nothing at the requested quality exists.
+
+    Off by default: a failover or a pre-flight substitution may not silently
+    degrade a step.  The old "a weaker answer beats a failed turn" fallback is
+    still available, but only when the operator asks for it.
+    """
 
     def __post_init__(self) -> None:
         if self.profile not in ("generic", "legacy"):
@@ -218,6 +225,15 @@ def _tool_result_view(messages: list[dict[str, Any]], last: dict[str, Any]) -> d
     Error markers are preserved: ``is_error`` is the Anthropic way of saying
     the tool failed, which is exactly the signal that asks for the strong
     model, so it is carried as a boolean flag rather than faked into the text.
+
+    A parallel step can carry several results.  Every one contributes its
+    content and every resolvable name is kept in ``names``; the rules then refuse
+    the step if *any* name is hard.  ``name`` is only a deterministic
+    representative for readers that expect the old single-name shape -- the
+    router itself never uses it to downgrade a mixed result.  A result whose id
+    is missing or unknown is recorded as ``unresolved_tool`` rather than being
+    guessed from a sibling, so an unclassifiable block cannot make the step
+    look easy.
     """
     blocks = last.get("content")
     if not isinstance(blocks, list):
@@ -230,7 +246,8 @@ def _tool_result_view(messages: list[dict[str, Any]], last: dict[str, Any]) -> d
     if not results:
         return last
     parts: list[str] = []
-    name: str | None = None
+    names: list[str] = []
+    unresolved = False
     failed = False
     for result in results:
         content = result.get("content")
@@ -241,18 +258,32 @@ def _tool_result_view(messages: list[dict[str, Any]], last: dict[str, Any]) -> d
         elif isinstance(content, list):
             parts.append(_text_of(content))
         tool_use_id = result.get("tool_use_id")
-        if name is None and tool_use_id is not None:
-            name = _tool_use_name(messages, tool_use_id)
+        resolved = (
+            _tool_use_names(messages, tool_use_id) if tool_use_id is not None else ()
+        )
+        if resolved:
+            names.extend(resolved)
+        else:
+            unresolved = True
     normalized: dict[str, Any] = {"role": "tool", "content": "\n".join(parts)}
     if failed:
         normalized["is_error"] = True
-    if name is not None:
-        normalized["name"] = name
+    if names:
+        normalized["names"] = tuple(names)
+        normalized["name"] = _representative_tool(names)
+    if unresolved:
+        normalized["unresolved_tool"] = True
     return normalized
 
 
-def _tool_use_name(messages: list[dict[str, Any]], tool_use_id: str) -> str | None:
-    """The name of the ``tool_use`` block with ``tool_use_id``, if any."""
+def _tool_use_names(messages: list[dict[str, Any]], tool_use_id: object) -> tuple[str, ...]:
+    """Every name declared for ``tool_use_id``, nearest assistant turn first.
+
+    Duplicate ids are kept rather than collapsed: an ambiguous id that maps to
+    both a read and an edit is a mixed step, and choosing one by result order
+    would reintroduce the downgrade this aggregation exists to prevent.
+    """
+    names: list[str] = []
     for message in reversed(messages):
         if message.get("role") != "assistant":
             continue
@@ -266,8 +297,27 @@ def _tool_use_name(messages: list[dict[str, Any]], tool_use_id: str) -> str | No
                 and block.get("id") == tool_use_id
             ):
                 name = block.get("name")
-                return name if isinstance(name, str) else None
-    return None
+                if isinstance(name, str):
+                    names.append(name)
+    return tuple(names)
+
+
+def _tool_use_name(messages: list[dict[str, Any]], tool_use_id: str) -> str | None:
+    """The nearest ``tool_use`` name for ``tool_use_id``, if any."""
+    names = _tool_use_names(messages, tool_use_id)
+    return names[0] if names else None
+
+
+def _representative_tool(names: list[str] | tuple[str, ...]) -> str:
+    """A stable single name for the view; hard names win over easy ones.
+
+    "Hard" means the generic rule's non-easy families (edit and unknown), not a
+    new severity ordering.  Ties break on the name itself, so result order can
+    never change the representative.  The router decides from ``names`` and
+    ``unresolved_tool``, not from this convenience field.
+    """
+    hard = [name for name in names if classify_tool(name) not in ("read", "shell")]
+    return sorted(hard or names)[0]
 
 
 def _routing_messages(body: dict[str, Any]) -> list[dict[str, Any]]:
@@ -308,6 +358,46 @@ def _tool_name(messages: list[Any], tool_message: dict[str, Any]) -> str | None:
             break  # only the nearest preceding assistant message is consulted
     name = tool_message.get("name")
     return name if isinstance(name, str) else None
+
+
+def _view_tool_names(messages: list[Any], tool_message: dict[str, Any]) -> tuple[str, ...]:
+    """Every tool name this normalized tool turn represents.
+
+    Anthropic parallel results carry ``names``; all other tool turns still go
+    through the original id-then-name resolution.  A name is never fabricated
+    for an unresolved id -- that case is tracked separately and fails the easy
+    check.
+    """
+    names = tool_message.get("names")
+    if isinstance(names, (tuple, list)):
+        return tuple(name for name in names if isinstance(name, str))
+    name = _tool_name(messages, tool_message)
+    return (name,) if name is not None else ()
+
+
+def _view_tools_easy(
+    messages: list[Any], tool_message: dict[str, Any], config: RouterConfig
+) -> bool:
+    """Whether *every* tool in the turn is mechanical work.
+
+    The mixed case is resolved by refusing it, not by ranking families: one
+    edit or unclassifiable result is enough to keep the step on the strong
+    model, whichever order the blocks arrived in.
+    """
+    if tool_message.get("unresolved_tool") is True:
+        return False
+    names = _view_tool_names(messages, tool_message)
+    return bool(names) and all(_is_easy(name, config) for name in names)
+
+
+def _view_has_shell(
+    messages: list[Any], tool_message: dict[str, Any], config: RouterConfig
+) -> bool:
+    """Whether any tool in the turn is shell work subject to the output cap."""
+    return any(
+        _tool_class(name, config) == "shell"
+        for name in _view_tool_names(messages, tool_message)
+    )
 
 
 def _tool_class(tool: str, config: RouterConfig) -> ToolClass:
@@ -401,25 +491,33 @@ def _limited_target(
     ranked: Collection[str],
     qualities: dict[str, float] | None,
     requested: str,
+    *,
+    allow_below_floor: bool = False,
 ) -> str:
     """The best replacement for a model the provider has locked out.
 
-    Quality is held where it can be: the replacement must be at least as capable
-    as the model the caller asked for.  Only when no such model passed the gates
-    is the strongest available fallback used, because a slightly weaker answer
-    beats a guaranteed failure.
+    Quality is held: the replacement must be at least as capable as the model
+    the caller asked for.  When no such model passed the gates, there is no
+    substitute -- the request is forwarded to the requested model anyway and
+    the cooldown stays advisory.  ``allow_below_floor`` restores the old
+    "strongest available" fallback for operators who prefer a weaker answer
+    to a failed turn.
+
+    A requested model with no known quality has no floor to hold, so it gets
+    no substitution unless the same flag is set.
     """
     if not ranked:
         return ""
-    floor = (qualities or {}).get(requested)
     options = [model for model in ranked if model != requested]
     if not options:
         return ""
-    if floor is not None and qualities:
-        at_least = [model for model in options if qualities.get(model, 0.0) >= floor]
-        if at_least:
-            return at_least[0]
-    return options[0]
+    floor = (qualities or {}).get(requested)
+    if floor is None:
+        return options[0] if allow_below_floor else ""
+    at_least = [model for model in options if (qualities or {}).get(model, 0.0) >= floor]
+    if at_least:
+        return at_least[0]
+    return options[0] if allow_below_floor else ""
 
 
 def decide(
@@ -443,12 +541,14 @@ def decide(
     2. a trailing ``tool`` message carrying an error marker -> STAY;
     3. a trailing ``tool`` message whose shell output is over
        ``config.big_output_chars`` -> STAY;
-    4. a trailing ``tool`` message from an easy tool -- under ``generic`` that
-       is any read- or shell-family name -- with enough requests since the
-       last switch -> SWITCH to a member of ``config.pool``.  A session already
-       running on the target *holds* it: that hold is a SWITCH, not a STAY,
-       because STAY forwards the caller's own model and would drop the session
-       off the cheap model on every other turn;
+    4. a trailing ``tool`` message whose every result is an easy tool -- under
+       ``generic`` that is any read- or shell-family name -- with enough
+       requests since the last switch -> SWITCH to a member of ``config.pool``.
+       Parallel results are only as easy as their hardest member, so a mixed
+       read/edit step stays on the strong model whatever order the blocks took.
+       A session already running on the target *holds* it: that hold is a
+       SWITCH, not a STAY, because STAY forwards the caller's own model and
+       would drop the session off the cheap model on every other turn;
     5. anything else -> STAY.
 
     ``ranked`` is the ordered output of the three routing gates (cheapest
@@ -480,7 +580,12 @@ def decide(
     # mattering.  This is checked before every other rule so a limited model is
     # never kept just because the last turn looked hard.
     if isinstance(requested_model, str) and requested_model in limited:
-        target = _limited_target(ranked or (), qualities, requested_model)
+        target = _limited_target(
+            ranked or (),
+            qualities,
+            requested_model,
+            allow_below_floor=config.allow_below_floor,
+        )
         if target:
             decision = _switch(
                 target,
@@ -502,19 +607,20 @@ def decide(
         if last.get("is_error") is True or any(marker in text for marker in markers):
             decision = _stay("tool error: needs strong model")
         else:
-            # Rule 3: cheap mechanical work.
-            tool = _tool_name(messages, last)
-            if tool is not None:
-                tool_class = _tool_class(tool, config)
+            # Rule 3: cheap mechanical work.  A parallel result is only as
+            # easy as its hardest member; one edit (or one unresolvable id)
+            # keeps the whole step on the strong model.
+            tools = _view_tool_names(messages, last)
+            if _view_tools_easy(messages, last, config):
                 if (
-                    tool_class == "shell"
+                    _view_has_shell(messages, last, config)
                     and config.big_output_chars is not None
                     and len(text) >= config.big_output_chars
                 ):
                     decision = _stay(
                         f"shell output too large: {len(text)} >= {config.big_output_chars} chars"
                     )
-                elif _is_easy(tool, config):
+                else:
                     pool = tuple(ranked) if ranked is not None else config.pool
                     target = _pool_target(
                         state,
@@ -556,7 +662,7 @@ def decide(
                             decision = Decision(
                                 action="SWITCH",
                                 target_model=target,
-                                reason=f"easy tool: {tool}",
+                                reason="easy tool: " + ", ".join(sorted(set(tools))),
                                 target_effort="low" if config.effort_policy else None,
                             )
                         else:
@@ -564,8 +670,6 @@ def decide(
                                 f"hysteresis: {since_switch} of"
                                 f" {config.min_gap} requests since last switch"
                             )
-                else:
-                    decision = _stay(f"no rule matched: keep {requested_model}")
             else:
                 decision = _stay(f"no rule matched: keep {requested_model}")
     else:
@@ -581,10 +685,8 @@ def decide(
         )
         if role == "user" or is_error:
             decision = replace(decision, target_effort="high")
-        elif role == "tool":
-            tool = _tool_name(messages, last)
-            if tool is not None and _is_easy(tool, config):
-                decision = replace(decision, target_effort="low")
+        elif role == "tool" and _view_tools_easy(messages, last, config):
+            decision = replace(decision, target_effort="low")
     return decision
 
 
@@ -615,7 +717,13 @@ def availability_switch(
     when the refusal stands.  Suppressing the switch rather than applying and
     then refusing it is deliberate: the caller gets the provider's own answer.
     """
-    decision = replace(previous, action="SWITCH", target_model=target, reason=reason)
+    decision = replace(
+        previous,
+        action="SWITCH",
+        target_model=target,
+        reason=reason,
+        persisted_only=False,
+    )
     applied = applied_target(
         decision,
         requested=requested,

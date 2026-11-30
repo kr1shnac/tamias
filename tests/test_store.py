@@ -21,10 +21,12 @@ from tamias.store import (  # noqa: E402
     COLUMNS,
     EFFORT_VALUES,
     GENERATION_ID_MAX_CHARS,
+    PATH_MAX_CHARS,
     ROUTE_VALUES,
     Store,
     StoreError,
     sanitize_effort,
+    sanitize_path,
     sanitize_route,
 )
 from tamias.types import CostBreakdown, Decision, Usage  # noqa: E402
@@ -75,6 +77,7 @@ def log(
     effort_used: str | None = None,
     decision_target_effort: str | None = None,
     route: str | None = None,
+    path: object = None,
 ) -> int:
     return store.log_request(
         ts,
@@ -93,6 +96,7 @@ def log(
         effort_used=effort_used,
         decision_target_effort=decision_target_effort,
         route=route,
+        path=path,
     )
 
 
@@ -343,6 +347,7 @@ def test_columns_are_the_documented_set(store: Store) -> None:
         "failure_type",
         "router_mode",
         "route",
+        "path",
     )
 
 
@@ -430,10 +435,18 @@ def test_reopening_an_old_schema_adds_nullable_audit_columns(tmp_path: Path) -> 
             "status TEXT NOT NULL, decision_action TEXT NOT NULL, "
             "decision_target_model TEXT, decision_reason TEXT NOT NULL)"
         )
+        conn.execute(
+            "INSERT INTO requests (id, ts, session_id, model_requested, model_used, "
+            "price_sheet_date, status, decision_action, decision_reason, input_tokens) "
+            "VALUES (1, ?, 'session-old', 'model-a', 'model-a', ?, '200', 'STAY', "
+            "'old row', 5)",
+            (TS, SHEET_DATE),
+        )
 
     opened = Store(path)
     try:
         columns = {row[1] for row in opened._conn.execute("PRAGMA table_info(requests)")}
+        kept = opened.rows()
     finally:
         opened.close()
 
@@ -451,7 +464,12 @@ def test_reopening_an_old_schema_adds_nullable_audit_columns(tmp_path: Path) -> 
         "failure_type",
         "router_mode",
         "route",
+        "path",
     } <= columns
+    # The upgrade adds a NULL column; it does not lose the rows already there.
+    assert len(kept) == 1
+    assert kept[0]["input_tokens"] == 5
+    assert kept[0]["path"] is None
 
 
 def test_effort_fields_are_nullable_and_persisted(store: Store) -> None:
@@ -603,6 +621,68 @@ def test_sanitize_route_is_pure_and_type_tolerant() -> None:
     assert sanitize_route("chat") == "chat"
 
 
+# --- path is a bare relayed path, never the query string, headers or body -----
+
+
+def test_a_passthrough_row_stores_the_path_it_relayed(store: Store) -> None:
+    log(store, route="passthrough", path="/v1/embeddings")
+
+    assert store.rows()[-1]["path"] == "/v1/embeddings"
+
+
+def test_a_metered_row_stores_no_path(store: Store) -> None:
+    log(store, route="chat")
+
+    assert store.rows()[-1]["path"] is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "/v1/models?api_key=sk-or-v1-0123456789abcdef",
+        "/v1/models#fragment",
+        "/v1/models ",
+        "authorization: Bearer sk-or-v1-0123456789abcdef",
+        '{"prompt":"SECRET-PROMPT"}',
+        "v1/models",
+        "",
+        "/v1/" + "a" * PATH_MAX_CHARS,
+        None,
+        123,
+        ["/v1/models"],
+    ],
+    ids=[
+        "query-string",
+        "fragment",
+        "trailing-space",
+        "header",
+        "body",
+        "not-absolute",
+        "empty",
+        "too-long",
+        "none-value",
+        "not-a-string",
+        "not-a-scalar",
+    ],
+)
+def test_a_path_that_is_not_a_bare_path_is_stored_as_null(
+    store: Store, value: object
+) -> None:
+    log(store, route="passthrough", path=value)
+
+    (row,) = store.rows()
+    assert row["path"] is None
+
+
+def test_sanitize_path_is_pure_and_type_tolerant() -> None:
+    assert sanitize_path(None) is None
+    assert sanitize_path(True) is None
+    assert sanitize_path(b"/v1/models") is None
+    assert sanitize_path("/v1/models?stream=true") is None
+    assert sanitize_path("/v1/models") == "/v1/models"
+    assert sanitize_path("/v1/threads/abc%20def") == "/v1/threads/abc%20def"
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
 def test_a_new_database_and_any_sidecars_are_private_to_the_user(tmp_path: Path) -> None:
     """The log is per-session metering: the file, WAL, SHM and journal are 0600.
@@ -723,3 +803,146 @@ def test_prune_deletes_more_rows_than_one_statement_can_bind(store: Store) -> No
 
     assert result == {"deleted": 1199, "remaining": 1}
     assert len(store.rows()) == 1
+
+
+def _identity(row: sqlite3.Row) -> tuple[int, str, str, int | None]:
+    """The fields a prune must never silently change on a surviving row."""
+    return (int(row["id"]), str(row["ts"]), str(row["generation_id"]), row["input_tokens"])
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"keep_days": -1}, id="keep_days=-1"),
+        pytest.param({"keep_days": 0}, id="keep_days=0"),
+        pytest.param({"keep_rows": -1}, id="keep_rows=-1"),
+        pytest.param({"keep_rows": 0}, id="keep_rows=0"),
+    ],
+)
+def test_prune_rejects_non_positive_retention(store: Store, kwargs: dict[str, int]) -> None:
+    """A bad retention count must not reach a DELETE, even via the Store API."""
+    log(store, ts=days_ago(400), generation_id="gen-old")
+    log(store, ts=days_ago(1), generation_id="gen-new")
+    before = [_identity(row) for row in store.rows()]
+
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        store.prune(**kwargs)
+
+    assert [_identity(row) for row in store.rows()] == before
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        pytest.param("keep_days", True, id="keep_days=True"),
+        pytest.param("keep_rows", False, id="keep_rows=False"),
+        pytest.param("keep_days", 1.0, id="keep_days=1.0"),
+        pytest.param("keep_rows", "1", id="keep_rows='1'"),
+        pytest.param("keep_days", object(), id="keep_days=object()"),
+    ],
+)
+def test_prune_rejects_invalid_retention_types(store: Store, name: str, value: object) -> None:
+    """Booleans are ints in Python but are not retention counts."""
+    log(store)
+    before = [_identity(row) for row in store.rows()]
+
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        store.prune(**{name: value})
+
+    assert [_identity(row) for row in store.rows()] == before
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"keep_days": -1}, {"keep_rows": 0}],
+    ids=["dry-run-keep_days=-1", "dry-run-keep_rows=0"],
+)
+def test_prune_dry_run_still_rejects_invalid_retention(
+    store: Store, kwargs: dict[str, int]
+) -> None:
+    log(store, ts=days_ago(400), generation_id="gen-old")
+    log(store, ts=days_ago(1), generation_id="gen-new")
+    before = [_identity(row) for row in store.rows()]
+
+    with pytest.raises(ValueError, match="must be a positive integer"):
+        store.prune(dry_run=True, **kwargs)
+
+    assert [_identity(row) for row in store.rows()] == before
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "offender"),
+    [
+        pytest.param({"keep_days": 30, "keep_rows": 0}, "keep_rows", id="valid-days-bad-rows"),
+        pytest.param({"keep_days": -1, "keep_rows": 2}, "keep_days", id="bad-days-valid-rows"),
+    ],
+)
+def test_combined_prune_policy_rejects_the_invalid_half(
+    store: Store, kwargs: dict[str, int], offender: str
+) -> None:
+    """One valid policy does not excuse an invalid one in the same call."""
+    log(store, ts=days_ago(400), generation_id="gen-old")
+    log(store, ts=days_ago(1), generation_id="gen-new")
+    before = [_identity(row) for row in store.rows()]
+
+    with pytest.raises(ValueError, match=rf"{offender} must be a positive integer"):
+        store.prune(**kwargs)
+
+    assert [_identity(row) for row in store.rows()] == before
+
+
+def test_combined_positive_prune_policies_still_union(store: Store) -> None:
+    """Both supplied policies still apply together, not one instead of the other."""
+    old_id = log(store, ts=days_ago(400), generation_id="gen-old")
+    mid_id = log(store, ts=days_ago(10), generation_id="gen-mid")
+    new_id = log(store, ts=days_ago(1), generation_id="gen-new")
+
+    result = store.prune(keep_days=30, keep_rows=1)
+
+    assert result == {"deleted": 2, "remaining": 1}
+    [(row_id, generation_id)] = [(row[0], row[2]) for row in map(_identity, store.rows())]
+    assert (row_id, generation_id) == (new_id, "gen-new")
+    assert old_id != row_id
+    assert mid_id != row_id
+
+
+def test_prune_positive_keep_rows_keeps_the_newest_identities(store: Store) -> None:
+    old_id = log(store, ts=days_ago(400), generation_id="gen-old")
+    mid_id = log(store, ts=days_ago(10), generation_id="gen-mid")
+    new_id = log(store, ts=days_ago(1), generation_id="gen-new")
+
+    result = store.prune(keep_rows=2)
+
+    assert result == {"deleted": 1, "remaining": 2}
+    remaining = [_identity(row) for row in store.rows()]
+    assert [(row[0], row[2]) for row in remaining] == [
+        (mid_id, "gen-mid"),
+        (new_id, "gen-new"),
+    ]
+    assert old_id not in [row[0] for row in remaining]
+
+
+def test_prune_positive_keep_days_keeps_the_recent_identities(store: Store) -> None:
+    old_id = log(store, ts=days_ago(400), generation_id="gen-old")
+    recent_id = log(store, ts=days_ago(1), generation_id="gen-new")
+
+    result = store.prune(keep_days=30)
+
+    assert result == {"deleted": 1, "remaining": 1}
+    [(row_id, row)] = [(int(row["id"]), row) for row in store.rows()]
+    assert row_id == recent_id
+    assert row_id != old_id
+    assert row["generation_id"] == "gen-new"
+    assert row["input_tokens"] == KNOWN_USAGE.input_tokens
+
+
+def test_prune_valid_dry_run_preserves_every_row(store: Store) -> None:
+    log(store, ts=days_ago(400), generation_id="gen-old")
+    log(store, ts=days_ago(1), generation_id="gen-new")
+    log(store, ts=days_ago(2), generation_id="gen-middle")
+    before = [_identity(row) for row in store.rows()]
+
+    result = store.prune(keep_days=30, dry_run=True)
+
+    assert result == {"deleted": 1, "remaining": 2}
+    assert [_identity(row) for row in store.rows()] == before

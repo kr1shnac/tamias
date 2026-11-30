@@ -28,7 +28,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from tamias.limits import LimitLedger
-from tamias.pricing import ModelPrice, PriceSheet
+from tamias.pricing import ModelPrice, PriceSheet, can_price, price_for
 from tamias.providers import ProviderCatalogue
 from tamias.registry import ModelInfo, Registry
 
@@ -252,8 +252,11 @@ def _supply_rejection(
         if not provider.configured:
             return f"provider {provider.name} has no credential"
     if require_priced:
-        price = sheet.get(info.id) if sheet is not None else None
-        if blended_cost(price) is None:
+        # Admission uses this same predicate: a tiered entry has base rates, so
+        # a blended number can be derived from it, but no per-request USD can be
+        # computed.  Accepting it here would let an unbudgeted key switch to a
+        # model whose cost later logs as UNKNOWN (and a budgeted key be refused).
+        if sheet is None or not can_price(info.id, sheet, info.aliases):
             return "unpriced"
     return None
 
@@ -263,6 +266,7 @@ def _health_rejection(
     catalogue: ProviderCatalogue | None,
     limits: LimitLedger | None,
     now: float | None,
+    wire: str,
 ) -> str | None:
     if limits is None:
         return None
@@ -271,10 +275,10 @@ def _health_rejection(
         resolved = catalogue.provider_for(info.id)
         if resolved is not None:
             provider = resolved.name
-    provider_limit = limits.provider_limited(provider, now)
+    provider_limit = limits.provider_limited(provider, now, wire=wire)
     if provider_limit is not None:
         return f"provider cooling down {int(provider_limit.remaining(now))}s"
-    limit = limits.get(provider, info.id, now)
+    limit = limits.get(provider, info.id, now, wire=wire)
     if limit is not None:
         return f"cooling down {int(limit.remaining(now))}s ({limit.reason})"
     return None
@@ -290,6 +294,7 @@ def build_pool(
     require_priced: bool = False,
     extra_providers: Mapping[str, str] | None = None,
     now: float | None = None,
+    wire: str = "chat",
 ) -> CandidatePool:
     """Run the three gates over every known model and rank what survives.
 
@@ -322,12 +327,14 @@ def build_pool(
             rejected.append(Rejection(info.id, provider_name, SUPPLY, supply))
             continue
 
-        health = _health_rejection(info, catalogue, limits, now)
+        health = _health_rejection(info, catalogue, limits, now, wire)
         if health is not None:
             rejected.append(Rejection(info.id, provider_name, HEALTH, health))
             continue
 
-        price = sheet.get(info.id) if sheet is not None else None
+        price = (
+            price_for(sheet, info.id, info.aliases)[0] if sheet is not None else None
+        )
         candidates.append(
             Candidate(
                 model=info.id,
@@ -348,6 +355,34 @@ def build_pool(
     )
 
 
+def _count_content(value: object, modality: str, chars: int) -> tuple[str, int]:
+    """Count text and modality in a wire-agnostic content value.
+
+    Chat puts a string or a list of parts in ``message.content``. Anthropic puts
+    instructions in a top-level ``system`` and hides tool output in a
+    ``tool_result`` block's ``content``. Walking the value instead of looking at
+    one shape keeps the context gate from becoming optimistic on either wire.
+    """
+    if isinstance(value, str):
+        return modality, chars + len(value)
+    if isinstance(value, Mapping):
+        kind = value.get("type")
+        if kind in ("image_url", "input_image", "image"):
+            modality = "image"
+        elif kind in ("input_audio", "audio"):
+            modality = "audio"
+        text = value.get("text")
+        if isinstance(text, str):
+            chars += len(text)
+        if "content" in value:
+            modality, chars = _count_content(value["content"], modality, chars)
+        return modality, chars
+    if isinstance(value, Iterable) and not isinstance(value, (str, bytes)):
+        for item in value:
+            modality, chars = _count_content(item, modality, chars)
+    return modality, chars
+
+
 def needs_from_body(body: Mapping[str, object]) -> Needs:
     """Read the three gate inputs straight out of a chat/responses request body."""
     messages = body.get("messages")
@@ -356,34 +391,20 @@ def needs_from_body(body: Mapping[str, object]) -> Needs:
 
     effort: str | None = None
     reasoning = body.get("reasoning")
-    if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+    if isinstance(reasoning, Mapping) and isinstance(reasoning.get("effort"), str):
         effort = reasoning["effort"]
     elif isinstance(body.get("reasoning_effort"), str):
         effort = body["reasoning_effort"]
 
     modality = "text"
     chars = 0
+    if "system" in body:
+        modality, chars = _count_content(body["system"], modality, chars)
     if isinstance(messages, list):
         for message in messages:
-            if not isinstance(message, dict):
+            if not isinstance(message, Mapping):
                 continue
-            content = message.get("content")
-            if isinstance(content, str):
-                chars += len(content)
-                continue
-            if not isinstance(content, list):
-                continue
-            for part in content:
-                if not isinstance(part, dict):
-                    continue
-                kind = part.get("type")
-                if kind in ("image_url", "input_image", "image"):
-                    modality = "image"
-                elif kind in ("input_audio", "audio"):
-                    modality = "audio"
-                text = part.get("text")
-                if isinstance(text, str):
-                    chars += len(text)
+            modality, chars = _count_content(message.get("content"), modality, chars)
     # A token is ~4 characters for English text; round up so the gate is a
     # guard rail rather than an invitation to overrun the window.
     tokens = (chars + 3) // 4
@@ -400,6 +421,7 @@ def pool_for_models(
     needs: Needs | None = None,
     require_priced: bool = False,
     now: float | None = None,
+    wire: str = "chat",
 ) -> CandidatePool:
     """Restrict the pool to ``models`` while keeping the same gates and order.
 
@@ -415,6 +437,7 @@ def pool_for_models(
         needs=needs,
         require_priced=require_priced,
         now=now,
+        wire=wire,
     )
     return CandidatePool(
         candidates=tuple(c for c in full.candidates if c.model in allowed),

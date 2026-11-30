@@ -60,6 +60,94 @@ def test_prune_reports_an_unusable_database_path_without_a_traceback(
     assert "request log directory" in err
 
 
+INVALID_RETENTION = [
+    pytest.param("--keep-days", "-1", id="keep_days=-1"),
+    pytest.param("--keep-days", "0", id="keep_days=0"),
+    pytest.param("--keep-rows", "-1", id="keep_rows=-1"),
+    pytest.param("--keep-rows", "0", id="keep_rows=0"),
+]
+
+
+def _seed_prune_db(db: Path) -> list[tuple[int, str, str]]:
+    """Create a disposable ledger with identifiable rows and return them."""
+    store = Store(db)
+    try:
+        for index in range(3):
+            ts = (datetime.now(UTC) - timedelta(minutes=index)).isoformat()
+            store.log_request(
+                ts,
+                f"session-{index}",
+                "model-a",
+                "model-a",
+                Usage(10 * (index + 1), index + 1, None, None),
+                CostBreakdown(0.001, "computed", "2026-11-28"),
+                10,
+                "200",
+                Decision(action="STAY", target_model=None, reason="synthetic"),
+                generation_id=f"gen-{index}",
+            )
+    finally:
+        store.close()
+    # Reopening applies the legacy session-id migration, so snapshot afterwards.
+    return _ledger_identity(db)
+
+
+def _ledger_identity(db: Path) -> list[tuple[int, str, str]]:
+    store = Store(db)
+    try:
+        return [
+            (int(row["id"]), str(row["session_id"]), str(row["generation_id"]))
+            for row in store.rows()
+        ]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(("flag", "value"), INVALID_RETENTION)
+def test_prune_invalid_retention_exits_nonzero(
+    tmp_path: Path, capsys, flag: str, value: str
+) -> None:
+    db = tmp_path / "log.sqlite"
+    _seed_prune_db(db)
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["prune", "--db", str(db), flag, value])
+
+    assert exc.value.code != 0
+    assert f"{flag} must be a positive integer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("flag", "value"), INVALID_RETENTION)
+def test_prune_invalid_retention_leaves_existing_database_unchanged(
+    tmp_path: Path, capsys, flag: str, value: str
+) -> None:
+    db = tmp_path / "log.sqlite"
+    seeded = _seed_prune_db(db)
+    before_bytes = db.read_bytes()
+    assert _ledger_identity(db) == seeded
+
+    with pytest.raises(SystemExit):
+        cli.main(["prune", "--db", str(db), flag, value])
+
+    assert db.read_bytes() == before_bytes
+    assert _ledger_identity(db) == seeded
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize(("flag", "value"), INVALID_RETENTION)
+def test_prune_invalid_retention_does_not_create_missing_database(
+    tmp_path: Path, capsys, flag: str, value: str
+) -> None:
+    db = tmp_path / "missing.sqlite"
+
+    with pytest.raises(SystemExit):
+        cli.main(["prune", "--db", str(db), flag, value])
+
+    assert list(tmp_path.iterdir()) == []
+    assert not db.exists()
+    capsys.readouterr()
+
+
 def test_serve_reports_an_unusable_database_path_without_a_traceback(
     tmp_path: Path, capsys
 ) -> None:
@@ -292,6 +380,27 @@ def test_run_rejects_disagreeing_router_mode_and_mode(
     assert code == 2
     assert command == []
     assert "disagree" in capsys.readouterr().err
+
+
+def test_allow_below_floor_is_off_by_default_and_forwarded_when_given(
+    monkeypatch, tmp_path: Path
+) -> None:
+    parser = cli.build_parser()
+    assert parser.parse_args(["serve"]).allow_below_floor is False
+    assert (
+        parser.parse_args(["serve", "--allow-below-floor"]).allow_below_floor is True
+    )
+
+    _write_prices(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    command = _capture_serve_command(monkeypatch)
+
+    assert cli.main(["run", "--", "fake-child"]) == 1
+    assert "--allow-below-floor" not in command
+
+    command = _capture_serve_command(monkeypatch)
+    assert cli.main(["run", "--allow-below-floor", "--", "fake-child"]) == 1
+    assert "--allow-below-floor" in command
 
 
 def test_run_does_not_pass_min_gap_when_unset(monkeypatch, tmp_path: Path) -> None:

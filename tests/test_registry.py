@@ -241,3 +241,54 @@ def test_resolve_effort_is_none_without_reasoning_support() -> None:
 
 def test_known_efforts_is_the_provider_vocabulary() -> None:
     assert set(KNOWN_EFFORTS) == {"none", "minimal", "low", "medium", "high", "xhigh"}
+
+
+# ---------- aliases (D6: price lookup only) ----------
+
+def test_aliases_are_parsed_for_price_lookup_only(tmp_path: Path) -> None:
+    path = _write(
+        tmp_path / "models.toml",
+        """
+[[models]]
+id = "stepfun-ai/step-5-preview"
+provider = "nvidia"
+context_window = 100000
+aliases = ["stepfun/step-5-preview", "stepfun-ai/step-5"]
+""",
+    )
+
+    registry = load_registry(path)
+
+    info = registry.require("stepfun-ai/step-5-preview")
+    assert info.aliases == ("stepfun/step-5-preview", "stepfun-ai/step-5")
+    assert registry.aliases("stepfun-ai/step-5-preview") == info.aliases
+    # An alias is not another name the model can be requested by.
+    assert registry.ids() == ("stepfun-ai/step-5-preview",)
+    assert registry.get("stepfun/step-5-preview") is None
+    assert registry.aliases("stepfun/step-5-preview") == ()
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        ["stepfun-ai/step-5-preview"],  # the model's own id
+        ["a", "a"],  # duplicate
+        ["a", 1],  # not a string
+        ["  "],  # blank
+        "a",  # not an array
+    ],
+)
+def test_an_invalid_alias_list_is_rejected(aliases: object) -> None:
+    document = {
+        "models": [
+            {
+                "id": "stepfun-ai/step-5-preview",
+                "provider": "nvidia",
+                "context_window": 100000,
+                "aliases": aliases,
+            }
+        ]
+    }
+
+    with pytest.raises(RegistryError):
+        parse_registry(document)

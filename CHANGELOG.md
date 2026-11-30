@@ -5,15 +5,75 @@ All notable changes to this project are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-11-29
+
+> **Release-candidate entry; not published.** This major version records six
+> externally visible contract changes relative to published `1.0.2`. An earlier
+> held engineering tree carried these changes while labelled `1.1.0`; that
+> label was held.
+> See [`docs/MIGRATION_2_0.md`](docs/MIGRATION_2_0.md) before tagging. Local
+> engineering validation is complete; remote CI has **NOT RUN**, publication has
+> **NOT RUN**, and `2.0.0` is not yet available on PyPI.
 
 A cross-platform and provider-agnostic proof pass: the Windows quoting holes are
 closed, the same gate runs on macOS and Windows, any provider's billing export
 can be reconciled, the documented live A/B actually exists, and the pop-up stops
-describing an arithmetic estimate as a realised saving.
+describing an arithmetic estimate as a realised saving. This candidate also adds
+an opt-in deterministic strict-budget contract with pinned admission pricing and
+explicit legacy/strict separation.
+
+### Breaking changes
+
+- **Below-floor routing fallback is now opt-in.** `serve` and `run` no longer
+  replace a rate-limited or locked-out model with a weaker candidate when no
+  candidate meets the requested quality floor. The old "strongest available
+  fallback" behaviour is restored only with `--allow-below-floor`; requests with
+  no known quality floor also get no substitution by default.
+- **A held session now forwards the router's target model.** A session already
+  running on the chosen target is recorded as `SWITCH ... held` rather than
+  `STAY`, because `STAY` forwards the caller's own model and dropped the session
+  off the target on the next turn. In `active` mode the wire model for those
+  turns therefore differs from `1.0.2`.
+- **`service install --min-gap` now inherits `serve`'s default.** Previously the
+  installer pinned `--min-gap 0` into the generated unit, so an installed
+  service routed the first easy turn while a foreground `serve` waited three.
+  Omitting the flag now uses `serve`'s default of `3`; operators who relied on
+  the implicit zero must pass `--min-gap 0` explicitly.
+- **`GET /health` is local and auth-exempt.** The gateway answers liveness
+  itself in every mode and writes no ledger row. It used to fall through to the
+  upstream relay and required a bearer token when authentication was enabled;
+  monitoring probes that depended on either behaviour must be updated.
+- **A configured token file now fails closed.** An unreadable, missing,
+  directory, non-UTF-8, empty or whitespace-only `$TAMIAS_AUTH_TOKEN_FILE` is a
+  startup configuration error (exit `2`) instead of being treated as "no token".
+- **A budget database records its mode and refuses mixed use.** The new marker
+  records legacy or strict at first open; opening the same ledger with the other
+  mode is refused. A strict ledger also no longer releases an uncertain hold
+  merely because its TTL elapsed. Use one database per mode and resolve old
+  holds explicitly before upgrading.
 
 ### Added
 
+- **Opt-in strict budget mode.** `tamias serve --strict-budget` selects a
+  narrower deterministic contract: an administrator-declared input-token bound,
+  a protocol-valid output bound, a pricing contract pinned at admission, exact
+  reservation identity on settlement, no TTL release of uncertain holds, and no
+  unreserved retry or failover on a money-limited request. Provider-reported
+  billing is stored for reconciliation but is never used as settlement input.
+  See [`docs/BUDGET.md`](docs/BUDGET.md) for the conditional invariant and
+  upgrade procedure.
+
+
+- **Both routed routes advertise the gateway's routing decision on the
+  response.** `x-tamias-router-mode`, `x-tamias-decision`,
+  `x-tamias-model-requested`, `x-tamias-model-used` and `x-tamias-reason` are
+  written on `/v1/chat/completions` and `/v1/messages`, streamed responses
+  included, so any client can learn which model actually ran and why — knowledge
+  the response body cannot carry, because the upstream only ever sees the
+  rewritten model. Read them with the mode: a `shadow` gateway records its
+  `SWITCH` and applies nothing, so `model-used` equals `model-requested` there
+  and never reads as a serving. The headers merge after the upstream's, so a
+  provider cannot forge them; a request the upstream never served carries none.
 - **`tamias report --routing-verdict` prints what each downgrade was followed
   by.** It reads `decision_reason`, which already distinguishes an easy tool turn
   from a failed one, and pairs each downgrade with the next turn in the same
@@ -52,6 +112,13 @@ describing an arithmetic estimate as a realised saving.
   checked rather than asserted.
 
 ### Changed
+
+- **Public documentation no longer claims universal savings or capability.**
+  The package description, README and budget guide now describe optional routing
+  under operator-configured gates, computed list-price estimates, and a
+  conditional strict-budget invariant over computed exposure. Provider invoices
+  remain authoritative, and no saving is claimed before both computed and billed
+  sides are reconciled.
 
 - **A hold is no longer recorded as a stay.** A session already running on the
   target the gates picked used to be marked `STAY`, which forwards the caller's
@@ -407,23 +474,22 @@ over when one refuses, and metering the result.
 - **An OpenCode TUI panel.** `tamias-opencode-plugin` 0.3.0 adds a
   `session.panel` dashboard beside the chat: requests, tokens, cost, the routed
   model, and free-versus-paid tiers read from the price sheet.
-- **The benchmark oracle (F-35 / §18 Phase 3).** `docs/benchmark/tasks.md`
-  specifies five benchmark tasks and the exact pass/fail predicate for each;
-  `tests/benchmark/tasks_fixture.py` generates them deterministically;
-  `tests/benchmark/oracle.py` scores them; `tests/benchmark/test_oracles.py`
-  proves each oracle fails the buggy fixture and passes the fixed one. T5
-  carries an anti-gaming clause (F-14): the oracle rejects any edit under the
-  task's `tests/`, because the completion signal must not be authored by the
-  graded agent. This is the apparatus `SSOT:160` calls "the entire gate". It
-  makes the benchmark *runnable*; power, sample size and the runner remain open.
-- **The three benchmark arms, including the F-18 null hypothesis.**
-  `tests/benchmark/arms.py` defines arm A (routing off), arm B (routing active)
-  and arm **C** (`static_cheap`): the cheap model pinned in the agent's own
-  configuration with **no proxy**. `tests/benchmark/test_arms.py` asserts arm C
-  uses no proxy and pins the cheap model, and that arms A and B are
-  byte-identical configs differing only in the serve-time routing mode. Without
-  arm C, a positive A-vs-B delta proves only that swapping models is cheaper —
-  which one config line already achieves.
+- **The benchmark oracle (historical).** A removed design document specified
+  five benchmark tasks and the exact pass/fail predicate for each; a removed
+  fixture generator produced them deterministically; a removed scorer and its
+  regression module proved each oracle failed the buggy fixture and passed the
+  fixed one. T5 carried an anti-gaming clause: the oracle rejected any edit
+  under the task's `tests/`, because the completion signal must not be authored
+  by the graded agent. This apparatus made that benchmark *runnable*; power,
+  sample size and the runner remained open.
+- **The three benchmark arms, including the null hypothesis.** A removed arm
+  module defined arm A (routing off), arm B (routing active) and arm **C**
+  (`static_cheap`): the cheap model pinned in the agent's own configuration with
+  **no proxy**. Its regression module asserted that arm C used no proxy and
+  pinned the cheap model, and that arms A and B were byte-identical configs
+  differing only in the serve-time routing mode. Without arm C, a positive
+  A-vs-B delta proves only that swapping models is cheaper — which one config
+  line already achieves.
 
 ### Changed
 
@@ -440,14 +506,13 @@ over when one refuses, and metering the result.
   generated file alone.
 - **Prune tests no longer depend on the calendar.** They anchor to
   `datetime.now(UTC)`, so a date rollover cannot fail the gate.
-- **The publish-state guard skipped `docs/audit/claims.md`
-  (`tests/test_docs_integrity.py`).** The code-truth ledger is the file that
-  *outranks* the SSOT, yet it was absent from the guard's file list, so it kept
-  asserting the package was unpublished for a full release after `0.1.0a8`
-  shipped. The file is now scanned: reintroducing the stale wording fails the
-  gate.
-- **Two stale rows in `docs/audit/claims.md`.** The "nothing is on real PyPI"
-  row is corrected to PyPI `0.1.0a8`; the "type hints everywhere" row moves from
+- **The publish-state guard skipped the historical code-truth ledger
+  (`tests/test_docs_integrity.py`).** That ledger was the file that *outranked*
+  the SSOT, yet it was absent from the guard's file list, so it kept asserting
+  the package was unpublished for a full release after `0.1.0a8` shipped. The
+  ledger is now scanned: reintroducing the stale wording fails the gate.
+- **Two stale rows in that ledger.** The "nothing is on real PyPI" row was
+  corrected to PyPI `0.1.0a8`; the "type hints everywhere" row moved from
   `VERIFIED` to `UNVERIFIED`, because no type checker runs in the gate.
 
 ### Verified
@@ -516,11 +581,9 @@ over when one refuses, and metering the result.
   (`saved_upper_bound` on a row, `saving_upper_total` in the summary). The
   estimate label is now
   `"[estimate; cache-aware, can be negative; not measured]"`, and the dashboard
-  Saving card says how many priced rows have no cache-aware saving. A losing
-  switch is asserted by
-  `tests/test_cli.py::test_report_shows_a_negative_saving_when_a_switch_would_have_lost`
-  and
-  `tests/test_dashboard.py::test_a_cache_miss_replay_can_show_a_negative_saving`.
+  Saving card says how many priced rows have no cache-aware saving. Losing
+  switches are asserted by the CLI regression in `tests/test_cli.py` and were
+  also asserted by a removed dashboard regression.
 
 ## [0.1.0a6] - 2026-10-15
 

@@ -8,7 +8,9 @@ provider asks for must be honoured when it is longer than the ladder.
 
 from __future__ import annotations
 
+import sqlite3
 import time
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +20,7 @@ from tamias.limits import (
     QUOTA_TTL_SECONDS,
     RETRYABLE_STATUSES,
     UNAVAILABLE_SECONDS,
+    WIRE_404_WINDOW_SECONDS,
     LimitLedger,
     Quota,
     parse_retry_after,
@@ -123,6 +126,92 @@ def test_a_429_locks_the_model_out_and_the_lock_expires():
     assert ledger.get("openrouter", "cheap/model", now=NOW + 1).until == NOW + BACKOFF_SECONDS[0]
     assert ledger.is_limited("openrouter", "cheap/model", now=NOW + 1)
     assert not ledger.is_limited("openrouter", "cheap/model", now=NOW + BACKOFF_SECONDS[0] + 1)
+
+
+def test_a_cooldown_is_scoped_to_the_wire_that_earned_it():
+    ledger = LimitLedger(":memory:")
+    ledger.record("nvidia", "stepfun/step-5-preview", 404, wire="messages", now=NOW)
+
+    assert ledger.is_limited(
+        "nvidia", "stepfun/step-5-preview", now=NOW + 1, wire="messages"
+    )
+    assert not ledger.is_limited(
+        "nvidia", "stepfun/step-5-preview", now=NOW + 1, wire="chat"
+    )
+
+
+def test_an_old_cooldown_row_is_migrated_as_chat(tmp_path: Path):
+    path = tmp_path / "limits.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        """
+CREATE TABLE model_limits (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    until REAL NOT NULL,
+    status INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    strikes INTEGER NOT NULL,
+    updated REAL NOT NULL,
+    PRIMARY KEY (provider, model)
+);
+INSERT INTO model_limits
+    (provider, model, until, status, reason, strikes, updated)
+VALUES ('nvidia', 'old/model', 1800000060.0, 404, 'not offered', 1, 1800000000.0);
+"""
+    )
+    connection.commit()
+    connection.close()
+
+    ledger = LimitLedger(path)
+    limit = ledger.get("nvidia", "old/model", now=NOW + 1, wire="chat")
+
+    assert limit is not None and limit.wire == "chat"
+    assert not ledger.is_limited("nvidia", "old/model", now=NOW + 1, wire="messages")
+
+
+def test_a_missing_wire_is_remembered_per_provider_and_expires():
+    ledger = LimitLedger(":memory:")
+    ledger.remember_wire_unsupported("nvidia", "messages", now=NOW)
+
+    assert ledger.wire_unsupported("nvidia", "messages", now=NOW + 1)
+    assert not ledger.wire_unsupported("nvidia", "chat", now=NOW + 1)
+    assert not ledger.wire_unsupported("openrouter", "messages", now=NOW + 1)
+    assert not ledger.wire_unsupported(
+        "nvidia", "messages", now=NOW + UNAVAILABLE_SECONDS + 1
+    )
+
+
+def test_only_distinct_models_inside_the_window_count_as_a_missing_wire():
+    """One model asked twice is still one model; the window is one hour."""
+    ledger = LimitLedger(":memory:")
+    ledger.record("nvidia", "one", 404, wire="messages", now=NOW)
+    assert ledger.recent_404_models("nvidia", "messages", now=NOW + 1) == ("one",)
+
+    ledger.record("nvidia", "one", 404, wire="messages", now=NOW + 100)
+    assert ledger.recent_404_models("nvidia", "messages", now=NOW + 200) == ("one",)
+
+    ledger.record("nvidia", "two", 404, wire="messages", now=NOW + 200)
+    assert ledger.recent_404_models("nvidia", "messages", now=NOW + 300) == (
+        "one",
+        "two",
+    )
+    assert ledger.recent_404_models("nvidia", "chat", now=NOW + 300) == ()
+    assert ledger.recent_404_models("openrouter", "messages", now=NOW + 300) == ()
+
+    # ``one`` is now older than the window, so only ``two`` remains evidence.
+    assert ledger.recent_404_models(
+        "nvidia", "messages", now=NOW + WIRE_404_WINDOW_SECONDS + 101
+    ) == ("two",)
+
+
+def test_clearing_a_provider_also_forgets_its_missing_wires():
+    ledger = LimitLedger(":memory:")
+    ledger.remember_wire_unsupported("nvidia", "messages", now=NOW)
+
+    ledger.clear("nvidia")
+
+    assert not ledger.wire_unsupported("nvidia", "messages", now=NOW + 1)
 
 
 def test_the_cooldown_escalates_with_repeated_strikes():

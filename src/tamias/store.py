@@ -43,6 +43,7 @@ __all__ = [
     "sanitize_project",
     "sanitize_effort",
     "sanitize_route",
+    "sanitize_path",
     "GENERATION_ID_MAX_CHARS",
     "EFFORT_MAX_CHARS",
     "EFFORT_VALUES",
@@ -84,6 +85,14 @@ EFFORT_MAX_CHARS = max(len(value) for value in EFFORT_VALUES)
 # the upstream off the metered routes, without pricing it (F-12).
 ROUTE_VALUES = frozenset({"chat", "messages", "responses", "passthrough"})
 
+# A passthrough row records the *path* it relayed, so an off-route request can
+# be told apart from another without storing its query string, headers or body.
+# Like the other caller-influenced columns it is admitted by shape: an absolute
+# path made of the characters RFC 3986 allows, never a query string, header or
+# body text.  Anything else is stored as NULL.
+PATH_MAX_CHARS = 512
+_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*")
+
 FAILURE_STAGES = frozenset({"setup", "stream"})
 FAILURE_TYPES = frozenset(
     {
@@ -94,6 +103,7 @@ FAILURE_TYPES = frozenset(
         "protocol_error",
         "timeout",
         "transport",
+        "client_disconnect",
     }
 )
 
@@ -110,6 +120,17 @@ def sanitize_route(value: object) -> str | None:
     if not isinstance(value, str):
         return None
     return value if value in ROUTE_VALUES else None
+
+
+def sanitize_path(value: object) -> str | None:
+    """Return `value` when it is a bare absolute path, else None (SQL NULL).
+
+    A query string, a fragment, whitespace (so no header or body text), or a
+    path longer than :data:`PATH_MAX_CHARS` is not a path this column accepts.
+    """
+    if not isinstance(value, str) or len(value) > PATH_MAX_CHARS:
+        return None
+    return value if _PATH.fullmatch(value) else None
 
 
 def sanitize_failure(value: object, allowed: frozenset[str]) -> str | None:
@@ -174,6 +195,7 @@ COLUMNS = (
     "failure_type",
     "router_mode",
     "route",
+    "path",
 )
 
 _CREATE_TABLE = f"""
@@ -207,7 +229,8 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
     failure_stage TEXT,
     failure_type TEXT,
     router_mode TEXT,
-    route TEXT
+    route TEXT,
+    path TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_requests_session ON {TABLE}(session_id);
 CREATE TABLE IF NOT EXISTS {META_TABLE} (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -263,6 +286,20 @@ class StoreError(ValueError):
     input as a clean exit 1/2, so an unusable database path reports one line
     instead of a traceback from deep inside :mod:`sqlite3`.
     """
+
+
+def _positive_retention(value: object, name: str) -> int:
+    """Return a positive retention count, or reject it before any deletion.
+
+    Zero and negatives are not "keep less": with ``keep_rows`` they retain no
+    rows (or, for -1, all of them via SQLite's unlimited LIMIT), and with
+    ``keep_days`` they move the cutoff into the future and drop the ledger.
+    Booleans are rejected too: ``True`` is an ``int`` in Python but is not a
+    retention count a caller meant to type.
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer (got {value!r})")
+    return value
 
 
 class Store:
@@ -334,6 +371,7 @@ class Store:
             ("failure_type", "TEXT"),
             ("router_mode", "TEXT"),
             ("route", "TEXT"),
+            ("path", "TEXT"),
         ):
             if name not in present:
                 self._conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN {name} {definition}")
@@ -395,6 +433,7 @@ class Store:
         failure_type: str | None = None,
         router_mode: str | None = None,
         route: str | None = None,
+        path: object = None,
     ) -> int:
         """Append one request and return its row id.
 
@@ -414,6 +453,11 @@ class Store:
         the stage, one of the coded types from :mod:`tamias.upstream` for the
         kind.  Only coded values may be written here; a row with either set
         records the proxy's own 502, never upstream text or credentials.
+
+        ``path`` is the relayed path of a passthrough row, passed through
+        :func:`sanitize_path` so only a bare absolute path reaches the log: the
+        query string, headers and body are never stored.  Metered rows leave it
+        NULL.
         """
         row = (
             ts,
@@ -445,6 +489,7 @@ class Store:
             sanitize_failure(failure_type, FAILURE_TYPES),
             router_mode,
             sanitize_route(route),
+            sanitize_path(path),
         )
         with self._lock:
             cursor = self._conn.execute(_INSERT, row)
@@ -468,11 +513,16 @@ class Store:
         ``keep_days`` drops rows whose parseable timestamp is older than that
         many days; an unparseable timestamp is never assumed old.  ``keep_rows``
         drops every row but the newest N by id.  At least one policy is
-        required.  With ``dry_run`` nothing is deleted, but the same counts are
-        computed and returned, for ``tamias prune --dry-run``.
+        required, and every supplied policy must be a positive integer.  With
+        ``dry_run`` nothing is deleted, but the same counts are computed and
+        returned, for ``tamias prune --dry-run``.
         """
         if keep_days is None and keep_rows is None:
             raise ValueError("prune requires keep_days and/or keep_rows")
+        if keep_days is not None:
+            keep_days = _positive_retention(keep_days, "keep_days")
+        if keep_rows is not None:
+            keep_rows = _positive_retention(keep_rows, "keep_rows")
         with self._lock:
             total = int(self._conn.execute(f"SELECT COUNT(*) FROM {TABLE}").fetchone()[0])
             doomed: set[int] = set()

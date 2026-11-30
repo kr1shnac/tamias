@@ -66,8 +66,9 @@ class Decision:
 
     availability marks a switch that exists because the requested model cannot
     answer right now (a provider limit), not because a cheaper model would do.
-    Shadow mode suppresses *savings* decisions, never this one: sending a
-    request to a model already known to be locked out only wastes the turn.
+    It is recorded in every mode, but only active mode applies it pre-flight:
+    shadow still sends the requested model and may fail over after the provider
+    refuses it.
     """
 
     action: Literal["STAY", "SWITCH"]

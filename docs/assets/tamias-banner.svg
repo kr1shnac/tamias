@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title desc">
+  <title id="title">Tamias — Big brain. Small bill.</title>
+  <desc id="desc">Tamias wordmark on a midnight card with the official tagline.</desc>
+  <rect width="1200" height="300" rx="28" fill="#101820"/>
+  <rect x="1" y="1" width="1198" height="298" rx="27" fill="none" stroke="#1E2E3A"/>
+  <g opacity="0.55" stroke="#0D9488" stroke-width="1">
+    <path d="M0 74H1200" opacity="0.08"/>
+    <path d="M0 226H1200" opacity="0.08"/>
+    <path d="M948 0V300" opacity="0.08"/>
+  </g>
+  <g transform="translate(64 92)">
+    <rect width="96" height="96" rx="24" fill="#0D9488"/>
+    <rect x="22" y="25" width="52" height="10" rx="5" fill="#F5F7FA"/>
+    <rect x="22" y="43" width="36" height="10" rx="5" fill="#F5F7FA" opacity="0.9"/>
+    <rect x="22" y="61" width="22" height="10" rx="5" fill="#F5F7FA" opacity="0.8"/>
+    <circle cx="70" cy="66" r="5" fill="#101820"/>
+  </g>
+  <text x="192" y="172" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="96" font-weight="700" letter-spacing="-2" fill="#F5F7FA">Tamias</text>
+  <text x="196" y="224" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="40" font-weight="600" fill="#99F6E4">Big brain. Small bill.</text>
+  <rect x="196" y="244" width="140" height="4" rx="2" fill="#0D9488"/>
+  <g transform="translate(1000 84)" fill="none" stroke-linecap="round">
+    <path d="M0 64C54 64 54 18 108 18" stroke="#0D9488" stroke-width="3" opacity="0.8"/>
+    <path d="M0 96C72 96 72 50 144 50" stroke="#64748B" stroke-width="2" opacity="0.55"/>
+    <circle cx="0" cy="64" r="7" fill="#0D9488" stroke="none"/>
+    <circle cx="108" cy="18" r="7" fill="#99F6E4" stroke="none"/>
+    <circle cx="144" cy="50" r="5" fill="#64748B" stroke="none"/>
+  </g>
+</svg>

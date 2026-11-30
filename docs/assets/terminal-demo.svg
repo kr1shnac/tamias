@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="560" viewBox="0 0 760 560" role="img" aria-labelledby="title desc">
+  <title id="title">Tamias offline demo receipt</title>
+  <desc id="desc">An authentic excerpt from the local tamias demo run, showing one request, token counts, computed cost, unknown billed cost and zero shadow switches.</desc>
+  <rect width="760" height="560" rx="24" fill="#101820"/>
+  <rect x="1" y="1" width="758" height="558" rx="23" fill="none" stroke="#1E2E3A"/>
+  <path d="M0 52H760" stroke="#1E2E3A"/>
+  <circle cx="30" cy="26" r="6" fill="#64748B" opacity="0.65"/>
+  <circle cx="50" cy="26" r="6" fill="#64748B" opacity="0.45"/>
+  <circle cx="70" cy="26" r="6" fill="#0D9488" opacity="0.8"/>
+  <text x="96" y="31" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="16" font-weight="600" fill="#94A3B8">tamias demo · offline mock upstream</text>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="24" fill="#F5F7FA" xml:space="preserve">
+    <text x="44" y="112" fill="#99F6E4">$ tamias demo</text>
+    <text x="44" y="158">status: 200</text>
+    <text x="44" y="204">requests: 1</text>
+    <text x="44" y="250">tokens: 11 input / 7 output / 3 cached</text>
+    <text x="44" y="296">total cost (computed, not billed): &lt;$0.0001</text>
+    <text x="44" y="342" fill="#99F6E4">billed cost: UNKNOWN</text>
+    <text x="44" y="388">requests shadow mode would have switched: 0</text>
+  </g>
+  <text x="44" y="500" font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="20" fill="#94A3B8">Offline mock · no API key · estimate, not a bill</text>
+</svg>

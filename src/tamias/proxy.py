@@ -50,6 +50,7 @@ through to the catch-all relay.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -69,6 +70,7 @@ from fastapi import FastAPI, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from tamias import (
+    __version__,
     anthropic_adapter,
     candidates,
     pricing,
@@ -82,26 +84,39 @@ from tamias import misroute as misroute_mod
 from tamias import providers as providers_mod
 from tamias import sse as sse_module
 from tamias.budget import (
-    CURRENT_KEY_ID,
     DEFAULT_REQUEST_CEILING_USD,
     RATE_WINDOW_SECONDS,
     BudgetedLog,
+    PinnedPricing,
     Reserve,
+    clear_request_reservation,
     estimate_tokens,
+    mark_request_forwarded,
+    own_request_reservation,
     parse_usd,
+    release_unforwarded_reservation,
+    retry_permitted,
 )
 from tamias.effort import EFFORT_MODES, apply_effort
 from tamias.keys import Key, KeyStore
-from tamias.pricing import PriceSheet
+from tamias.pricing import PriceSheet, conservative_ceiling_usd
 from tamias.registry import Registry, empty_registry
 from tamias.router import RouterConfig
 from tamias.store import sanitize_generation_id, sanitize_project
 from tamias.types import CostBreakdown, Decision, SessionState, Usage
 from tamias.upstream import (
+    CLIENT_DISCONNECT,
+    DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS,
+    DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS,
     SETUP,
     STREAM,
+    TrackedStreamingResponse,
     UpstreamFailure,
     classify_http_error,
+    first_chunk,
+    shielded,
+    stream_failure,
+    timed_chunks,
 )
 from tamias.upstream import (
     send as upstream_send,
@@ -123,6 +138,77 @@ UNKNOWN_MODEL = "unknown"
 METERED_PATHS = frozenset(
     (CHAT_PATH, anthropic_adapter.MESSAGES_PATH, responses_adapter.RESPONSES_PATH)
 )
+
+# Strict money-limited keys may reach only the metered routes above and these
+# local, verified non-billable reads.  Every other path -- including the
+# unpriced catch-all passthrough and its query-string model tricks -- is refused
+# before any upstream call.  A path is listed only because this gateway answers
+# it itself and no provider request is created.
+STRICT_LOCAL_GET_PATHS = frozenset(("/health", "/limits", "/policy", "/v1/models"))
+
+# The narrow billing contract.  Output limits are route-specific: sending a
+# Responses field to chat, or two fields that disagree, is not a request this
+# gateway can price safely.  The allowlists deliberately exclude tools,
+# reasoning, media, provider-side context and pricing/service-tier knobs.
+_STRICT_OUTPUT_FIELDS: dict[str, tuple[str, ...]] = {
+    CHAT_PATH: ("max_tokens", "max_completion_tokens"),
+    anthropic_adapter.MESSAGES_PATH: ("max_tokens",),
+    responses_adapter.RESPONSES_PATH: ("max_output_tokens",),
+}
+_STRICT_ALLOWED_FIELDS: dict[str, frozenset[str]] = {
+    CHAT_PATH: frozenset(
+        {
+            "model",
+            "messages",
+            "max_tokens",
+            "max_completion_tokens",
+            "stream",
+            "stream_options",
+            "temperature",
+            "top_p",
+            "stop",
+            "seed",
+            "response_format",
+            "user",
+            "metadata",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs",
+            "top_logprobs",
+            "n",
+            "usage",
+        }
+    ),
+    anthropic_adapter.MESSAGES_PATH: frozenset(
+        {
+            "model",
+            "messages",
+            "system",
+            "max_tokens",
+            "stream",
+            "temperature",
+            "top_p",
+            "top_k",
+            "stop_sequences",
+            "metadata",
+        }
+    ),
+    responses_adapter.RESPONSES_PATH: frozenset(
+        {
+            "model",
+            "input",
+            "instructions",
+            "max_output_tokens",
+            "stream",
+            "temperature",
+            "top_p",
+            "user",
+            "metadata",
+            "store",
+        }
+    ),
+}
 
 _SESSION_CAP = 1000
 
@@ -368,6 +454,26 @@ def _named_model(model: object) -> str | None:
     return None
 
 
+def _route_level_404(response: httpx.Response, model: str) -> bool:
+    """Whether a 404 body describes the route rather than one model.
+
+    An empty body, a non-JSON body, or JSON that mentions neither the requested
+    id nor the word "model" is the endpoint saying it does not exist.  A body
+    that names the id (or models in general) is a model-level refusal: the
+    endpoint is there, this id is not served on it.
+    """
+    raw = response.content
+    if not raw.strip():
+        return True
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return True
+    text = json.dumps(payload, ensure_ascii=False).lower()
+    model_mentioned = bool(model) and model.lower() in text
+    return not model_mentioned and "model" not in text
+
+
 def _bad_request(message: str) -> JSONResponse:
     return JSONResponse(
         {"error": {"message": message, "type": "invalid_request_error"}}, status_code=400
@@ -416,35 +522,69 @@ def _unknown_provider(model: str, providers: tuple[str, ...]) -> JSONResponse:
     )
 
 
+def budget_disallows_failover(request: Request) -> bool:
+    """Whether this caller may not make a second, unreserved upstream attempt.
+
+    Budget admission reserves exactly one request: its model, its final bytes and
+    (in strict mode) its pinned prices.  A retry would forward a second attempt
+    that no reservation authorised, so every key with an enforced limit is held
+    to one attempt.  That includes rate- and token-limited keys, whose single
+    reservation counts one request; silently making a second connection would
+    break the same contract.  Callers without limits keep the existing failover
+    behaviour, subject to the router's own pin and allowlist rules.
+    """
+    key = getattr(request.state, "key", None)
+    if key is None:
+        return False
+    return bool(key.limits.enforced) or bool(
+        getattr(request.state, "budget_pinned", False)
+    )
+
+
+def clear_budget_context() -> None:
+    """Forget any hold left in this task before a request is admitted.
+
+    Local refusals are logged too.  Without this, a refusal that never reserved
+    could settle a previous request's hold if both happened in one task.
+    """
+    clear_request_reservation()
+
+
 def _next_retry_target(
     pool: candidates.CandidatePool,
     capabilities: Registry,
     refused: str,
     *,
     require_priced: bool,
+    allow_below_floor: bool = False,
 ) -> str:
     """The next gated model after ``refused`` was turned away, or ``""``.
 
-    Quality is held where it can be.  The retry prefers a model at least as
-    capable as the one that refused; only when no such model is left does it
-    fall back to the strongest survivor.  A cheaper answer beats a failed turn,
-    but a silent downgrade on a hard step is not the default.
+    Quality is held.  The retry only considers a model at least as capable as
+    the one that refused; when none is left there is no substitute, and the
+    caller returns the upstream error unchanged.  ``allow_below_floor``
+    restores the old strongest-survivor fallback.  A requested model with no
+    known quality gets no substitution unless that flag is set.
 
     Shared by every route that can fail over, so a refusal on one wire selects
     the same successor as a refusal on another.
     """
     info = capabilities.get(refused)
-    floor = candidates.quality_of(info) if info is not None else 0.0
-    best = pool.best(
-        exclude={refused},
-        min_quality=floor,
-        require_priced=require_priced,
-    )
-    if best is None:
-        remaining = [c for c in pool.candidates if c.model != refused]
-        if require_priced:
-            remaining = [c for c in remaining if c.priced]
-        best = max(remaining, key=lambda c: c.quality) if remaining else None
+    floor = candidates.quality_of(info) if info is not None else None
+    if floor is not None:
+        best = pool.best(
+            exclude={refused},
+            min_quality=floor,
+            require_priced=require_priced,
+        )
+        if best is not None:
+            return best.model
+    if not allow_below_floor:
+        return ""
+    remaining = [c for c in pool.candidates if c.model != refused]
+    if require_priced:
+        remaining = [c for c in remaining if c.priced]
+    best = max(remaining, key=lambda c: c.quality) if remaining else None
     return best.model if best is not None else ""
 
 
@@ -456,7 +596,12 @@ def _payment_required(key: Key, ceiling: Decimal, reserve: Reserve) -> JSONRespo
     states arithmetic the caller and the operator can both check.  ``model_cap``
     names the model's own sub-cap; ``budget`` is the key's total.
     """
-    what = "budget" if reserve.reason == "budget" else f"{reserve.model!r} sub-cap"
+    if reserve.reason == "overshoot":
+        what = "budget locked after a ceiling violation"
+    elif reserve.reason == "budget":
+        what = "budget"
+    else:
+        what = f"{reserve.model!r} sub-cap"
     return JSONResponse(
         {
             "error": {
@@ -469,6 +614,149 @@ def _payment_required(key: Key, ceiling: Decimal, reserve: Reserve) -> JSONRespo
             }
         },
         status_code=402,
+    )
+
+
+def _strict_text_content(value: object) -> bool:
+    """Whether a message's content is text only (no media or file parts)."""
+    if isinstance(value, str):
+        return True
+    if not isinstance(value, list) or not value:
+        return False
+    for part in value:
+        if not isinstance(part, dict):
+            return False
+        # Anthropic text blocks omit ``type``; OpenAI text parts name it.
+        if part.get("type", "text") != "text":
+            return False
+        if not isinstance(part.get("text"), str):
+            return False
+    return True
+
+
+def _strict_content_ok(path: str, document: dict[str, Any]) -> bool:
+    """The supported request shapes: one text-only prompt, no tools or context."""
+    if path in (CHAT_PATH, anthropic_adapter.MESSAGES_PATH):
+        messages = document.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return False
+        for message in messages:
+            if not isinstance(message, dict) or set(message) - {"role", "content"}:
+                return False
+            if not isinstance(message.get("role"), str):
+                return False
+            if not _strict_text_content(message.get("content")):
+                return False
+        system = document.get("system")
+        if path == anthropic_adapter.MESSAGES_PATH and system is not None:
+            if not _strict_text_content(system):
+                return False
+        return True
+    if path == responses_adapter.RESPONSES_PATH:
+        prompt = document.get("input")
+        if isinstance(prompt, str):
+            return bool(prompt)
+        if not isinstance(prompt, list) or not prompt:
+            return False
+        for item in prompt:
+            if not isinstance(item, dict):
+                return False
+            if set(item) - {"role", "content", "type", "text"}:
+                return False
+            if "role" in item and not _strict_text_content(item.get("content")):
+                return False
+            if "text" in item and not isinstance(item["text"], str):
+                return False
+        return True
+    return False
+
+
+def _strict_request_bounds(
+    path: str,
+    body: bytes,
+    final_model: str | None,
+    input_upper_tokens: int | None,
+) -> tuple[int | None, str | None]:
+    """Validate the exact outbound request and return its output-token bound.
+
+    The returned ceiling is computed from the *final* model and bytes the
+    gateway will send upstream.  Anything outside the narrow contract is a
+    refusal, not an optimistic estimate.
+    """
+    try:
+        document = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None, "outbound request is not valid JSON"
+    if not isinstance(document, dict):
+        return None, "outbound request is not a JSON object"
+    model = document.get("model")
+    if final_model is None or model != final_model:
+        return None, "the outbound model must be a non-empty string matching the priced model"
+    allowed = _STRICT_ALLOWED_FIELDS.get(path)
+    if allowed is None:
+        return None, "route has no supported billing contract"
+    extra = sorted(set(document) - allowed)
+    if extra:
+        return None, f"unsupported billable request fields: {', '.join(extra)}"
+    if "n" in document:
+        n = document["n"]
+        if isinstance(n, bool) or not isinstance(n, int) or n != 1:
+            return None, "only a single completion (n = 1) is supported"
+    output_fields = _STRICT_OUTPUT_FIELDS[path]
+    limits: list[int] = []
+    for field in output_fields:
+        if field not in document:
+            continue
+        value = document[field]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None, f"{field} must be a non-negative integer"
+        limits.append(value)
+    if not limits:
+        return None, f"no valid output-token limit for this route ({'/'.join(output_fields)})"
+    if len(set(limits)) > 1:
+        return None, "conflicting output-token limits"
+    if not _strict_content_ok(path, document):
+        return None, "only text-only, single-turn prompts without tools or external context"
+    if (
+        isinstance(input_upper_tokens, bool)
+        or not isinstance(input_upper_tokens, int)
+        or input_upper_tokens <= 0
+    ):
+        return None, "no positive administrator-declared input-token upper bound is configured"
+    return min(limits), None
+
+
+def _unboundable(model: str | None, why: str) -> JSONResponse:
+    """403: this request is outside the strict budget safety contract."""
+    return JSONResponse(
+        {
+            "error": {
+                "message": (
+                    f"strict budget cannot bound {model!r}: {why}. "
+                    "Declare an input-token upper bound and supply a valid "
+                    "output-token limit for a fully quoted price-sheet entry."
+                ),
+                "type": "unsupported_budget_contract",
+            }
+        },
+        status_code=403,
+    )
+
+
+def _unsupported_budget_route(path: str) -> JSONResponse:
+    """403: a strict money-limited key reached a route the gateway cannot price."""
+    return JSONResponse(
+        {
+            "error": {
+                "message": (
+                    f"strict budget cannot price {path!r}: only the metered completion "
+                    "routes and local discovery/management reads are available to a "
+                    "money-limited key."
+                ),
+                "type": "unsupported_budget_contract",
+            }
+        },
+        status_code=403,
     )
 
 
@@ -879,7 +1167,7 @@ def _verify_active_target(
                 "(its registry entry has tools = false); every routed step is a "
                 "tool-loop step, so the target must be able to continue the loop"
             )
-        if not pricing.can_price(target, sheet):
+        if not pricing.can_price(target, sheet, info.aliases):
             raise ValueError(
                 f"active routing target {target!r} is not priced by the price sheet: "
                 "an unpriced request settles as UNKNOWN, which a budget cannot "
@@ -903,8 +1191,12 @@ def create_app(
     effort_style: str = "openrouter",
     effort_mode: str = "off",
     registry: Registry | None = None,
+    models_registry: Registry | None = None,
     key_store: KeyStore | None = None,
     request_ceiling_usd: object = None,
+    strict_budget: bool = False,
+    strict_budget_input_upper_tokens: int | None = None,
+    strict_budget_input_upper_by_model: Mapping[str, int] | None = None,
     manifest: dict[str, Any] | None = None,
     manifest_key: object = None,
     trusted_hosts: object = None,
@@ -912,6 +1204,8 @@ def create_app(
     providers: providers_mod.ProviderCatalogue | None = None,
     limits: limits_mod.LimitLedger | None = None,
     misroute: misroute_mod.MisroutePolicy | None = None,
+    first_chunk_timeout: float | None = None,
+    stream_idle_timeout: float | None = None,
 ) -> FastAPI:
     if router_mode not in ("shadow", "off", "active"):
         raise ValueError(
@@ -920,6 +1214,18 @@ def create_app(
     if effort_mode not in EFFORT_MODES:
         allowed = ", ".join(EFFORT_MODES)
         raise ValueError(f"unknown effort mode: {effort_mode} (allowed: {allowed})")
+    first_chunk_timeout = (
+        DEFAULT_FIRST_CHUNK_TIMEOUT_SECONDS
+        if first_chunk_timeout is None
+        else float(first_chunk_timeout)
+    )
+    stream_idle_timeout = (
+        DEFAULT_STREAM_IDLE_TIMEOUT_SECONDS
+        if stream_idle_timeout is None
+        else float(stream_idle_timeout)
+    )
+    if first_chunk_timeout <= 0 or stream_idle_timeout <= 0:
+        raise ValueError("upstream stream timeouts must be positive")
     base = upstream_url.rstrip("/")
     timeout = upstream_timeout_seconds()
     client = httpx.AsyncClient(timeout=timeout, transport=transport)
@@ -947,7 +1253,7 @@ def create_app(
     # One ledger per app, sharing the key store's connection.  ``metered`` is the
     # request log every route writes through; it settles the caller's reservation
     # at the one point the response's real cost is known.
-    ledger = key_store.budget() if key_store is not None else None
+    ledger = key_store.budget(strict=strict_budget) if key_store is not None else None
     # The misroute policy is off unless the operator turns it on, and it never
     # changes which models are *eligible* -- only which one this session takes.
     misroute_policy = misroute if misroute is not None else misroute_mod.DEFAULT_POLICY
@@ -979,6 +1285,8 @@ def create_app(
     app = FastAPI(lifespan=lifespan)
     app.state.upstream_client = client
     app.state.upstream_timeout_seconds = timeout
+    app.state.first_chunk_timeout_seconds = first_chunk_timeout
+    app.state.stream_idle_timeout_seconds = stream_idle_timeout
     app.state.router_mode = router_mode
     app.state.router_config = routing
     app.state.inject_usage = inject_usage
@@ -986,6 +1294,13 @@ def create_app(
     app.state.effort_style = effort_style
     app.state.effort_mode = effort_mode
     app.state.registry = capabilities
+    # What GET /v1/models advertises.  ``registry`` is the routing universe
+    # (which discovery grows); the models endpoint answers from the registry the
+    # operator declared, so a provider's discovered catalogue cannot silently
+    # become this deployment's offer.
+    app.state.models_registry = (
+        capabilities if models_registry is None else models_registry
+    )
     app.state.key_store = key_store
     app.state.providers = catalogue
     app.state.limits = limit_ledger
@@ -995,6 +1310,13 @@ def create_app(
     app.state.manifest_key = manifest_key
     app.state.budget_ledger = ledger
     app.state.request_ceiling_usd = ceiling
+    app.state.strict_budget = strict_budget and ledger is not None
+    # The only prompt-size guarantee strict mode accepts: an administrator's
+    # declared per-model bound (or one global bound).  Without one, every
+    # billable request fails closed; raw request bytes are never used as a token
+    # ceiling.
+    app.state.strict_budget_input_upper_tokens = strict_budget_input_upper_tokens
+    app.state.strict_budget_input_upper_by_model = dict(strict_budget_input_upper_by_model or {})
     app.state.sessions = table
 
     # DNS-rebinding / cross-site guard (council run 20261020-1500 item [14]).
@@ -1031,13 +1353,51 @@ def create_app(
                 )
         return await call_next(request)
 
+    if key_store is not None and ledger is not None and ledger.strict:
+
+        @app.middleware("http")
+        async def strict_budget_route_guard(request: Request, call_next: Any) -> Response:
+            """Fail closed before forwarding any unpriceable route for a strict key.
+
+            The check is deliberately independent of model extraction: a multipart
+            body, malformed JSON, a nested model or a model in the query string
+            must not be how a money-limited key escapes the budget.  Registered
+            *before* authentication, it runs after ``require_auth`` has populated
+            ``request.state.key``; the project-prefix rewrite, registered later,
+            still runs ahead of it.
+            """
+            key = getattr(request.state, "key", None)
+            if key is not None and key.limits.priced:
+                path = request.scope["path"]
+                local_gets = STRICT_LOCAL_GET_PATHS
+                if not len(catalogue):
+                    # Without a provider catalogue this gateway has no local
+                    # /v1/models handler; the catch-all would forward the GET.
+                    local_gets = local_gets - {"/v1/models"}
+                allowed = (request.method == "POST" and path in METERED_PATHS) or (
+                    request.method == "GET" and path in local_gets
+                )
+                if not allowed:
+                    return _unsupported_budget_route(path)
+            return await call_next(request)
+
     if auth_token is not None or key_store is not None:
         @app.middleware("http")
         async def require_auth(request: Request, call_next: Any) -> Response:
+            # Liveness is public by design: the client polling /health is a
+            # monitor, not a caller spending a key, and it cannot hold the
+            # gateway's token.  Only this one GET is exempt; every other path
+            # still needs a credential when one is configured.
+            if request.method == "GET" and request.url.path == "/health":
+                return await call_next(request)
             header = request.headers.get("authorization", "")
             scheme, separator, credential = header.partition(" ")
             if not separator or scheme.lower() != "bearer":
                 return _unauthorized()
+            # A client-supplied project label is useful for logging, but it is
+            # never an authorization identity.  The key store is the only place
+            # a caller's project may come from.
+            request.state.authenticated_project = None
             if auth_token is not None and hmac.compare_digest(credential, auth_token):
                 # The operator's shared token carries no identity of its own.
                 request.state.key = None
@@ -1048,6 +1408,7 @@ def create_app(
                 if key is not None:
                     request.state.key = key
                     request.state.identity = "key"
+                    request.state.authenticated_project = key.project
                     if key.project is not None:
                         # The key's project is authoritative: a client cannot
                         # relabel its spend with a header it chose.
@@ -1103,7 +1464,9 @@ def create_app(
         request.state.project = project
         return await call_next(request)
 
-    def route_context(body: dict[str, Any], model_requested: str) -> dict[str, Any]:
+    def route_context(
+        body: dict[str, Any], model_requested: str, wire: str = "chat"
+    ) -> dict[str, Any]:
         """The three routing gates, as keyword arguments for ``decide``.
 
         Every route asks the same question -- what may this request run on, what
@@ -1112,7 +1475,7 @@ def create_app(
         forget the requested model's own quality, or move off a locked-out model
         without telling the router it was limited.
         """
-        pool = pool_for(body)
+        pool = pool_for(body, wire=wire)
         # No registry means no capability facts, so the static configured pool
         # stays authoritative rather than being replaced by an empty ranked list.
         ranked = pool.ids() if len(capabilities) else None
@@ -1125,13 +1488,18 @@ def create_app(
             # The requested model may sit outside the configured cheap pool.
             # Its own price is what decides whether a pool member is actually
             # cheaper, so price it here even though it cannot be a target.
+            requested_aliases = capabilities.aliases(model_requested)
             costs.setdefault(
                 model_requested,
-                candidates.blended_cost(sheet.get(model_requested)),
+                candidates.blended_cost(
+                    pricing.price_for(sheet, model_requested, requested_aliases)[0]
+                ),
             )
         limited: tuple[str, ...] = ()
         if model_requested:
-            locked = limit_ledger.get(provider_of(model_requested), model_requested)
+            locked = limit_ledger.get(
+                provider_of(model_requested), model_requested, wire=wire
+            )
             if locked is not None:
                 limited = (model_requested,)
         return {
@@ -1198,10 +1566,11 @@ def create_app(
                 qualities=qualities,
                 costs=costs,
             )
-        if router_mode != "active" and not decision.availability:
-            # Every non-active branch marks its decision: the escalation and the
-            # pin are recorded decisions too, and a consumer reading the log must
-            # not be able to tell them apart from one that was acted on.
+        if router_mode != "active":
+            # Every non-active branch marks its decision: the escalation, the
+            # pin and a pre-flight availability switch are recorded decisions
+            # too, and a consumer reading the log must not mistake them for one
+            # that was acted on.
             decision = replace(decision, persisted_only=True)
         # The switch index is deliberately *not* set here.  A decision is a
         # want; whether it was applied is only known once the response says
@@ -1320,6 +1689,12 @@ def create_app(
         if decision is not None:
             record.last_was_downgrade = decision.action == "SWITCH"
 
+    # Published so the Anthropic adapter advances the *same* session record with
+    # the *same* misroute policy.  A second, wire-local counter would let one
+    # protocol forget the strikes and escalation the other just recorded.
+    app.state.record_session_outcome = advance
+    app.state.misroute_policy = misroute_policy
+
     def _log_request(
         session_id: str,
         model_requested: str,
@@ -1335,9 +1710,12 @@ def create_app(
         failure_stage: str | None,
         failure_type: str | None,
         route: str,
+        path: object,
     ) -> None:
         """The synchronous half of :func:`record`: price it, then append it."""
-        cost = pricing.compute_cost(model_used, usage, sheet)
+        cost = pricing.compute_cost(
+            model_used, usage, sheet, aliases=capabilities.aliases(model_used)
+        )
         metered.log_request(
             datetime.now(UTC).isoformat(timespec="milliseconds"),
             session_id,
@@ -1362,6 +1740,7 @@ def create_app(
             failure_type=failure_type,
             router_mode=router_mode,
             route=route,
+            path=path,
         )
 
     async def record(
@@ -1379,6 +1758,7 @@ def create_app(
         failure_stage: str | None = None,
         failure_type: str | None = None,
         route: str = "chat",
+        path: object = None,
     ) -> None:
         """Append this request's ledger row.
 
@@ -1412,6 +1792,7 @@ def create_app(
                 failure_stage,
                 failure_type,
                 route,
+                path,
             )
         except Exception:
             logger.exception(
@@ -1422,6 +1803,49 @@ def create_app(
                 model_used,
                 status,
             )
+
+    async def cancelled_row(report: Mapping[str, Any]) -> None:
+        """The one row a request whose caller walked away mid-flight gets.
+
+        The request happened -- the upstream was paid -- so it is metered, not
+        silently dropped.  The pair says what the codes can prove: the request
+        got no further than waiting for the upstream (``setup``, because a
+        response object means the stream owns the row instead) and the reason
+        was the caller, not the provider.  Token counts are UNKNOWN: the upstream
+        never reported any.  ``status`` is the proxy's own 502-class answer, the
+        one every request the upstream never served is recorded with -- the
+        client is gone, so there is no status it was ever shown.
+
+        ``report`` is the facts the handler knew before it was cancelled; an
+        empty one means the caller left before the request was even parsed,
+        which forwarded nothing and is therefore not a request to meter.
+        """
+        # A cancellation before the first upstream byte bought nothing.  Release
+        # the exact hold at zero instead of charging the reservation ceiling;
+        # a forwarded request still takes the normal metered row below.
+        if release_unforwarded_reservation(ledger):
+            return
+        awaited = report.get("session_id")
+        if awaited is None:
+            return
+        model = report["model_requested"]
+        await shielded(
+            record(
+                awaited,
+                model,
+                model,
+                Usage(None, None, None, None),
+                report["started"],
+                502,
+                report["decision"],
+                project=report["project"],
+                effort_requested=report["effort_requested"],
+                effort_used=report["effort_used"],
+                failure_stage=SETUP,
+                failure_type=CLIENT_DISCONNECT,
+            )
+        )
+        advance(awaited, model, report["decision"], model)
 
     async def budget_gate(
         request: Request, key: Key, named: str | None, body: bytes | None
@@ -1445,26 +1869,87 @@ def create_app(
             return _budget_needs_model(key) if metered and limits.priced else None
         if not metered:
             return _unmetered_forbidden(named)
-        if limits.priced and not pricing.can_price(named, sheet):
+        if limits.priced and not pricing.can_price(
+            named, sheet, capabilities.aliases(named)
+        ):
             return _unpriced_forbidden(named)
-        # Settling is driven by this variable, read when the request is logged.
-        CURRENT_KEY_ID.set(key.key_id)
-        # The reservation is a write transaction on the budget ledger, so it runs
-        # on a worker thread: a reservation must not stall the loop while it
-        # commits, any more than logging one does.
-        reserve = await asyncio.to_thread(
-            ledger.try_reserve,
+        # In strict mode a money limit is reserved at a computed, pinned
+        # list-price ceiling.  If a genuine upper bound cannot be established,
+        # the request is refused here: it never reaches a provider.
+        effective_ceiling = ceiling
+        pricing_basis = f"flat request ceiling {ceiling}"
+        pinned: PinnedPricing | None = None
+        if ledger.strict and limits.priced:
+            per_model = app.state.strict_budget_input_upper_by_model
+            if named is not None and named in per_model:
+                input_upper = per_model[named]
+                bound_source = f"admin-declared per-model bound for {named}"
+            else:
+                input_upper = app.state.strict_budget_input_upper_tokens
+                bound_source = "admin-declared global input-token bound"
+            output_upper, why = _strict_request_bounds(
+                request.scope["path"], body or b"", named, input_upper
+            )
+            if why is not None:
+                return _unboundable(named, why)
+            assert output_upper is not None
+            bounded = conservative_ceiling_usd(
+                named,
+                sheet,
+                aliases=capabilities.aliases(named),
+                input_upper_tokens=input_upper,
+                output_upper_tokens=output_upper,
+            )
+            if bounded is None:
+                return _unboundable(named, "no bounded quoted price for this model")
+            effective_ceiling = bounded.usd
+            pricing_basis = (
+                f"{bounded.basis}; input_bound_source={bound_source}; "
+                f"final_model={named}; final_request_sha256="
+                f"{hashlib.sha256(body or b'').hexdigest()}"
+            )
+            # Settlement reuses exactly these rates and bounds.  The reported
+            # id may rename the model, but it may not reprice the request.
+            pinned = PinnedPricing(
+                model=named,
+                priced_as=bounded.priced_as,
+                max_input_rate=bounded.max_input_rate,
+                output_rate=bounded.output_rate,
+                input_upper_tokens=input_upper,
+                output_upper_tokens=output_upper,
+                fixed_fee_usd=bounded.fixed_fee_usd,
+                aliases=capabilities.aliases(named),
+                basis=pricing_basis,
+            )
+        # Settling is driven by these variables, read when the request is logged.
+        clear_request_reservation()
+        # Admission is one short SQLite commit.  It is deliberately *not* moved
+        # to a worker thread: cancellation of an ``asyncio.to_thread`` await
+        # leaves the thread free to commit after the request handler has gone,
+        # while the handler still owns no reservation id.  Keeping the commit
+        # and the ownership assignment in one synchronous step means a cancelled
+        # request cannot strand a strict hold it can no longer identify.
+        reserve = ledger.try_reserve(
             key.key_id,
             limits=limits,
             model=named,
-            ceiling_usd=ceiling,
+            ceiling_usd=effective_ceiling,
             token_estimate=estimate_tokens(body) if limits.tpm is not None else 0,
+            pricing_basis=pricing_basis,
+            pinned_pricing=pinned,
         )
         if reserve.allowed:
+            own_request_reservation(key.key_id, reserve.reservation_id)
+            if ledger.strict and limits.priced:
+                # A retry would be a second, separately billable upstream
+                # attempt.  Strict mode cannot reserve it without a new request
+                # identity, so it disables failover instead.
+                request.state.budget_pinned = True
             return None
+        clear_request_reservation()
         if reserve.reason in ("rpm", "tpm"):
             return _rate_limited(key, reserve)
-        return _payment_required(key, ceiling, reserve)
+        return _payment_required(key, effective_ceiling, reserve)
 
     def allowed_models_for(request: Request) -> tuple[str, ...] | None:
         """The models this caller's key may use, or None when unrestricted.
@@ -1506,6 +1991,7 @@ def create_app(
         allowlist and no limits is unaffected by all of this.
         """
         key = getattr(request.state, "key", None)
+        clear_budget_context()
         if key is None:
             return None
         named = _named_model(model)
@@ -1538,7 +2024,11 @@ def create_app(
         if stored is None:
             return _policy_absent()
         bound = stored.get("project") or ""
-        caller = getattr(request.state, "project", None)
+        # The project prefix and ``X-Tamias-Project`` are caller labels used for
+        # logging.  Authorization uses the project on the authenticated key, so
+        # a shared-token or projectless-key holder cannot relabel itself into a
+        # project whose signed policy it was never granted.
+        caller = getattr(request.state, "authenticated_project", None)
         if bound and caller != bound:
             return _policy_forbidden(bound, caller)
         try:
@@ -1550,6 +2040,46 @@ def create_app(
         except manifest_mod.ManifestError as exc:
             return _policy_unavailable(str(exc))
         return JSONResponse(verified)
+
+    @app.get("/health")
+    async def health() -> Response:
+        """Liveness.  Answered here, in every mode, so a monitor's probe is not
+        relayed to a single upstream (which, in multi-provider mode, has no
+        route and answers 502) and writes no ledger row.
+
+        The body is deliberately minimal: the gateway is up and the version it
+        runs.  No provider, key, count or requested path is named, and the
+        route is exempt from bearer auth so a monitor needs no credential.
+        """
+        return JSONResponse({"status": "ok", "version": __version__})
+
+    if len(catalogue):
+        @app.get("/v1/models")
+        async def list_models() -> Response:
+            """The operator's declared models, one entry per configured provider.
+
+            A provider catalogue has no single upstream that could answer this
+            question, so the gateway answers it from the registry it was given
+            at start-up.  Only entries whose provider holds a credential are
+            listed (an unconfigured provider serves nothing), and only the
+            declared registry is consulted: the ids discovery merged in are
+            facts about a provider's catalogue, not a statement about what this
+            deployment offers.  A model entry names an id and its owner and
+            nothing else -- no key, no base URL, no price -- and the call is a
+            read that writes no ledger row.
+            """
+            declared = getattr(app.state, "models_registry", None)
+            if declared is None:
+                declared = capabilities
+            data = []
+            for info in declared.all():
+                provider = catalogue.get(info.provider)
+                if provider is None or not provider.configured:
+                    continue
+                data.append(
+                    {"id": info.id, "object": "model", "owned_by": provider.name}
+                )
+            return JSONResponse({"object": "list", "data": data})
 
     @app.get("/limits")
     async def limits_status(
@@ -1678,22 +2208,27 @@ def create_app(
             return headers
         return catalogue.apply_auth(provider.name, headers)
 
-    def remember_transport_failure(model: str) -> None:
+    def remember_transport_failure(model: str, *, wire: str = "chat") -> None:
         """Cool a model down after a connection that never answered.
 
         ``setup``-stage failures only: a stream that dies halfway has already
         produced tokens, so the model is not unreachable, just unlucky.
         """
         provider = provider_of(model)
-        if limit_ledger.record(provider, model, limits_mod.TRANSPORT_FAILURE) is not None:
+        if (
+            limit_ledger.record(
+                provider, model, limits_mod.TRANSPORT_FAILURE, wire=wire
+            )
+            is not None
+        ):
             logger.info(
                 "transport failure provider=%s model=%s; cooling down",
                 provider or "-",
                 model,
             )
 
-    def pool_for(body: dict[str, Any]) -> candidates.CandidatePool:
-        """Run the three routing gates for this request.
+    def pool_for(body: dict[str, Any], *, wire: str = "chat") -> candidates.CandidatePool:
+        """Run the three routing gates for this request's wire.
 
         An explicit ``--cheap-model`` list stays an allowlist: a deployment that
         named its cheap models must not be silently widened to everything the
@@ -1712,12 +2247,13 @@ def create_app(
             # Active mode may only rewrite to a model the sheet can price: the
             # gateway reports the cost of the model that actually ran.
             "require_priced": router_mode == "active",
+            "wire": wire,
         }
         if routing.pool:
             return build(routing.pool, **kwargs)
         return build(**kwargs)
 
-    def retry_target(body: dict[str, Any], refused: str) -> str:
+    def retry_target(body: dict[str, Any], refused: str, *, wire: str = "chat") -> str:
         """The successor after ``refused`` was turned away, or ``""``.
 
         The pool is rebuilt rather than filtered: recording the refusal also
@@ -1726,10 +2262,11 @@ def create_app(
         routes ask this same question through ``app.state``.
         """
         return _next_retry_target(
-            pool_for(body),
+            pool_for(body, wire=wire),
             capabilities,
             refused,
             require_priced=router_mode == "active",
+            allow_below_floor=routing.allow_below_floor,
         )
 
     def provider_of(model: str) -> str:
@@ -1737,21 +2274,42 @@ def create_app(
             return ""
         return catalogue.provider_name_for(model)
 
-    def remember_limit(model: str, response: httpx.Response) -> None:
-        """Record a refusal so the next request routes around it."""
+    def unsupported_wire(model: str, wire: str) -> str | None:
+        """The provider known not to serve ``wire`` for ``model``, if any."""
+        provider = provider_of(model)
+        if provider and limit_ledger.wire_unsupported(provider, wire):
+            return provider
+        return None
+
+    async def remember_limit(
+        model: str, response: httpx.Response, *, wire: str = "chat"
+    ) -> None:
+        """Record a refusal so the next request on this wire routes around it."""
         provider = provider_of(model)
         if response.status_code < 400:
             if provider or model:
-                limit_ledger.clear(provider, model)
+                limit_ledger.clear(provider, model, wire=wire)
             # A provider's own quota headers arrive on a *successful* response
             # too, and that is the only moment its remaining count is truthful.
             limit_ledger.record_quota(limits_mod.quota_from_headers(provider, response.headers))
             return
+        if response.status_code == 404 and wire != "chat":
+            # Read the body before deciding whether the endpoint or the model
+            # is missing.  A 404 is still a refusal even when it is model-level.
+            await response.aread()
+            if _route_level_404(response, model):
+                # A missing adapter endpoint is a fact about the provider, not
+                # one model: every model there will answer the same way.
+                limit_ledger.remember_wire_unsupported(provider, wire)
         retry_after = limits_mod.parse_retry_after(response.headers.get("retry-after"))
         if retry_after is None:
             retry_after = _numeric_retry_after(response.headers)
         limited = limit_ledger.record(
-            provider, model, response.status_code, retry_after=retry_after
+            provider,
+            model,
+            response.status_code,
+            retry_after=retry_after,
+            wire=wire,
         )
         if limited is not None:
             logger.info(
@@ -1762,9 +2320,32 @@ def create_app(
                 int(limited.remaining()),
                 limited.strikes,
             )
+        if response.status_code == 404 and wire != "chat":
+            # Two different models refused on the same endpoint is the other
+            # proof that the wire itself is missing, even when each body reads
+            # as model-level.
+            if len(limit_ledger.recent_404_models(provider, wire)) >= 2:
+                limit_ledger.remember_wire_unsupported(provider, wire)
 
     @app.post(CHAT_PATH)
     async def chat_completions(request: Request) -> Response:
+        """The metered chat route: one row, however the request ends.
+
+        A thin guard around :func:`_chat_completions`, because a caller can walk
+        away while the upstream is still being waited on.  That cancellation is
+        delivered inside the handler, at whichever await it was sitting on, and
+        without this guard the request would be paid for by the upstream and
+        never recorded.
+        """
+        report: dict[str, Any] = {}
+        try:
+            return await _chat_completions(request, report)
+        except asyncio.CancelledError:
+            await cancelled_row(report)
+            raise
+
+    async def _chat_completions(request: Request, report: dict[str, Any]) -> Response:
+        clear_budget_context()
         raw = await request.body()
         try:
             body = json.loads(raw)
@@ -1784,36 +2365,33 @@ def create_app(
         # decision comes before the budget gate so the gate can price and cap
         # the model that will actually run; planning has no lasting side effect
         # for a request the gate then refuses.
+        pinned = pin_requested(dict(request.headers.items()))
+        # ``budget_pinned`` is set by ``authorize`` below, once the budget gate
+        # knows the request is admissible.  Read it only at the retry sites,
+        # never here: caching it now would capture the pre-gate default.
         decision = plan(
             session_id,
             body,
             model_requested,
-            pinned=pin_requested(dict(request.headers.items())),
+            pinned=pinned,
             **route_context(body, model_requested),
         )
         routed_model = router.applied_target(
             decision,
             requested=model_requested,
-            enabled=router_mode == "active" or decision.availability,
+            enabled=router_mode == "active",
             allowed=allowed_models_for(request),
         )
-        denied = await authorize(request, model_requested, raw, effective=routed_model)
-        if denied is not None:
-            return denied
-        streaming = bool(body.get("stream"))
-        requested_reasoning = body.get("reasoning")
-        effort_requested = (
-            requested_reasoning.get("effort")
-            if isinstance(requested_reasoning, dict)
-            and isinstance(requested_reasoning.get("effort"), str)
-            else body.get("reasoning_effort")
-        )
-        if not isinstance(effort_requested, str):
-            effort_requested = None
         running_model = routed_model or model_requested
         applied_effort = resolve_effort(running_model, decision)
-        effort_used = applied_effort if applied_effort is not None else effort_requested
-
+        # The budget gate must price the bytes and model that will actually be
+        # sent, not the caller's pre-routing body.  Anything the gateway adds
+        # (a routing rewrite, an effort field, an injected usage option) is
+        # therefore part of the strict billing contract.
+        final_content = outbound(raw, body, routed_model, applied_effort)
+        # Resolve the provider, the wire and the final outbound request *before*
+        # reserving money.  A local refusal here has never touched an upstream,
+        # so it must not leave a hold or charge a ceiling.
         root = root_for(running_model)
         if not root:
             # A catalogue is configured and nothing serves this model.  Sending
@@ -1831,10 +2409,39 @@ def create_app(
             )
 
         outgoing = build(routed_model)
+        streaming = bool(body.get("stream"))
+        requested_reasoning = body.get("reasoning")
+        effort_requested = (
+            requested_reasoning.get("effort")
+            if isinstance(requested_reasoning, dict)
+            and isinstance(requested_reasoning.get("effort"), str)
+            else body.get("reasoning_effort")
+        )
+        if not isinstance(effort_requested, str):
+            effort_requested = None
+        effort_used = applied_effort if applied_effort is not None else effort_requested
+
         started = time.perf_counter()
+        # Everything a cancellation row needs is known before admission, so
+        # publish it first.  A cancellation during or just after reservation can
+        # then be metered with the identity it belongs to; a pre-forward hold is
+        # released at zero by ``cancelled_row`` instead of charged at ceiling.
+        report.update(
+            session_id=session_id,
+            model_requested=model_requested,
+            decision=decision,
+            started=started,
+            project=request.state.project,
+            effort_requested=effort_requested,
+            effort_used=effort_used,
+        )
+        denied = await authorize(request, model_requested, final_content, effective=routed_model)
+        if denied is not None:
+            return denied
 
         if not streaming:
             try:
+                mark_request_forwarded()
                 upstream = await upstream_send(client, outgoing)
             except UpstreamFailure as exc:
                 # The provider never answered; remember that so the next request
@@ -1862,8 +2469,14 @@ def create_app(
             # that passed all three gates is safe and saves the turn.  A 404
             # counts too: it says this provider does not serve the model, which
             # is exactly the kind of refusal another candidate can absorb.
-            remember_limit(running_model, upstream)
-            if limits_mod.retryable(upstream.status_code):
+            await remember_limit(running_model, upstream)
+            # A pin is a statement about the step: the caller keeps the model
+            # even when the provider refuses it, so the refusal is returned
+            # unchanged instead of being papered over with another model.
+            if retry_permitted(
+                pinned=pinned,
+                budget_pinned=budget_disallows_failover(request),
+            ) and limits_mod.retryable(upstream.status_code):
                 fallback = retry_target(body, running_model)
                 if fallback:
                     decision, applied = router.availability_switch(
@@ -1886,6 +2499,7 @@ def create_app(
                     routed_model = applied
                     running_model = applied
                     try:
+                        mark_request_forwarded()
                         upstream = await upstream_send(client, build(applied))
                     except UpstreamFailure as exc:
                         # The retry is a second connection to a provider that
@@ -1909,7 +2523,7 @@ def create_app(
                         )
                         advance(session_id, model_requested, decision, model_requested)
                         return _upstream_failure_response()
-                    remember_limit(running_model, upstream)
+                    await remember_limit(running_model, upstream)
             payload: Any = None
             try:
                 payload = upstream.json()
@@ -1948,6 +2562,7 @@ def create_app(
             )
 
         try:
+            mark_request_forwarded()
             upstream = await upstream_send(client, outgoing, stream=True)
         except UpstreamFailure as exc:
             remember_transport_failure(running_model)
@@ -1971,8 +2586,11 @@ def create_app(
         # The status is known before a byte is relayed, so a refusal can still be
         # retried on another gated model without the client seeing a truncated
         # stream.
-        remember_limit(running_model, upstream)
-        if limits_mod.retryable(upstream.status_code):
+        await remember_limit(running_model, upstream)
+        if retry_permitted(
+            pinned=pinned,
+            budget_pinned=budget_disallows_failover(request),
+        ) and limits_mod.retryable(upstream.status_code):
             fallback = retry_target(body, running_model)
             if fallback:
                 decision, applied = router.availability_switch(
@@ -1993,6 +2611,7 @@ def create_app(
                 routed_model = applied
                 running_model = applied
                 try:
+                    mark_request_forwarded()
                     upstream = await upstream_send(client, build(applied), stream=True)
                 except UpstreamFailure as exc:
                     remember_transport_failure(running_model)
@@ -2012,8 +2631,111 @@ def create_app(
                     )
                     advance(session_id, model_requested, decision, model_requested)
                     return _upstream_failure_response()
-                remember_limit(running_model, upstream)
-        return StreamingResponse(
+                await remember_limit(running_model, upstream)
+
+        # A provider can accept the request and then go silent before its first
+        # body byte.  No byte has reached the caller, so that is still a setup
+        # failure: fail over exactly as a 504 would, and only then start the
+        # streaming response.
+        timeout_failure: UpstreamFailure | None = None
+        chunks: AsyncIterator[bytes]
+        if upstream.status_code < 400:
+            try:
+                first, chunks = await first_chunk(upstream, first_chunk_timeout)
+            except httpx.HTTPError as exc:
+                # The headers arrived but the body died before a byte was read.
+                # Nothing can be failed over without changing what the caller
+                # was already told, so keep the coded stream row the route has
+                # always written for this ending.
+                await upstream.aclose()
+                failure = UpstreamFailure(STREAM, classify_http_error(exc))
+                await record(
+                    session_id,
+                    model_requested,
+                    model_requested,
+                    Usage(None, None, None, None),
+                    started,
+                    502,
+                    decision,
+                    project=request.state.project,
+                    effort_requested=effort_requested,
+                    effort_used=effort_used,
+                    failure_stage=failure.stage,
+                    failure_type=failure.failure_type,
+                )
+                advance(session_id, model_requested, decision, model_requested)
+                return _upstream_failure_response()
+            except UpstreamFailure as exc:
+                timeout_failure = exc
+                await upstream.aclose()
+                remember_transport_failure(running_model)
+                fallback = (
+                    ""
+                    if not retry_permitted(
+                        pinned=pinned,
+                        budget_pinned=budget_disallows_failover(request),
+                    )
+                    else retry_target(body, running_model)
+                )
+                if fallback:
+                    decision, applied = router.availability_switch(
+                        decision,
+                        requested=model_requested,
+                        target=fallback,
+                        reason=(
+                            f"upstream timeout on {running_model}: retried on {fallback}"
+                        ),
+                        enabled=router_mode != "off",
+                        allowed=allowed_models_for(request),
+                    )
+                else:
+                    applied = None
+                if applied is None:
+                    await record(
+                        session_id,
+                        model_requested,
+                        model_requested,
+                        Usage(None, None, None, None),
+                        started,
+                        502,
+                        decision,
+                        project=request.state.project,
+                        effort_requested=effort_requested,
+                        effort_used=effort_used,
+                        failure_stage=exc.stage,
+                        failure_type=exc.failure_type,
+                    )
+                    advance(session_id, model_requested, decision, model_requested)
+                    return _upstream_failure_response()
+                routed_model = applied
+                running_model = applied
+                try:
+                    mark_request_forwarded()
+                    upstream = await upstream_send(client, build(applied), stream=True)
+                    first, chunks = await first_chunk(upstream, first_chunk_timeout)
+                except UpstreamFailure as retry_exc:
+                    await upstream.aclose()
+                    remember_transport_failure(running_model)
+                    await record(
+                        session_id,
+                        model_requested,
+                        model_requested,
+                        Usage(None, None, None, None),
+                        started,
+                        502,
+                        decision,
+                        project=request.state.project,
+                        effort_requested=effort_requested,
+                        effort_used=effort_used,
+                        failure_stage=retry_exc.stage,
+                        failure_type=retry_exc.failure_type,
+                    )
+                    advance(session_id, model_requested, decision, model_requested)
+                    return _upstream_failure_response()
+                await remember_limit(running_model, upstream)
+        else:
+            first, chunks = b"", upstream.aiter_bytes()
+        return TrackedStreamingResponse(
             _stream_chat(
                 upstream,
                 session_id,
@@ -2023,6 +2745,9 @@ def create_app(
                 request.state.project,
                 effort_requested,
                 effort_used,
+                first,
+                chunks,
+                timeout_failure,
             ),
             status_code=upstream.status_code,
             headers={
@@ -2047,6 +2772,9 @@ def create_app(
         project: object,
         effort_requested: str | None,
         effort_used: str | None,
+        first: bytes,
+        chunks: AsyncIterator[bytes],
+        timeout_failure: UpstreamFailure | None,
     ) -> AsyncIterator[bytes]:
         seen_model: Any = None
         seen_usage: Any = None
@@ -2064,8 +2792,9 @@ def create_app(
 
         assembler = sse_module.SseAssembler()
         failure: UpstreamFailure | None = None
+        client_gone = False
         try:
-            async for chunk in upstream.aiter_bytes():
+            async for chunk in timed_chunks(chunks, first, stream_idle_timeout):
                 yield chunk
                 events = list(assembler.feed(chunk))
                 for event in events:
@@ -2077,29 +2806,47 @@ def create_app(
                             payload = None
                         if payload is not None:
                             absorb(payload)
+        except UpstreamFailure as exc:
+            failure = exc
+            raise
         except httpx.HTTPError as exc:
             # The response had already started, so the client's byte stream ends
             # here; the ledger still records the cancellation as one coded row
             # rather than letting a failed request be silently absent.
             failure = UpstreamFailure(STREAM, classify_http_error(exc))
             raise
+        except (asyncio.CancelledError, GeneratorExit):
+            # Bytes were already relayed, so a caller that leaves is its own kind
+            # of ending: the row says who walked away rather than blaming the
+            # provider, and it keeps the status the provider did answer with.
+            client_gone = True
+            raise
         finally:
-            await upstream.aclose()
+            # Two awaits that have to finish even though the caller has gone:
+            # the upstream release, and the row recording what the upstream did
+            # report.  Shielding each is what keeps a cancellation -- or a
+            # generator being closed -- from losing either one.
+            await shielded(upstream.aclose())
             model_used = _model_name(seen_model)
-            await record(
-                session_id,
-                model_requested,
-                model_used,
-                to_usage(seen_usage),
-                started,
-                502 if failure is not None else upstream.status_code,
-                decision,
-                seen_generation_id,
-                project,
-                effort_requested,
-                effort_used,
-                failure_stage=failure.stage if failure is not None else None,
-                failure_type=failure.failure_type if failure is not None else None,
+            stage, kind = stream_failure(failure, client_gone)
+            if stage is None and timeout_failure is not None:
+                stage, kind = timeout_failure.stage, timeout_failure.failure_type
+            await shielded(
+                record(
+                    session_id,
+                    model_requested,
+                    model_used,
+                    to_usage(seen_usage),
+                    started,
+                    502 if failure is not None else upstream.status_code,
+                    decision,
+                    seen_generation_id,
+                    project,
+                    effort_requested,
+                    effort_used,
+                    failure_stage=stage,
+                    failure_type=kind,
+                )
             )
             advance(session_id, model_used, decision, model_requested)
 
@@ -2161,6 +2908,8 @@ def create_app(
                 failure_stage=SETUP,
                 failure_type=classify_http_error(exc),
                 route="passthrough",
+                # The path alone: the query string stays out of the log.
+                path=request.url.path,
             )
             return _upstream_failure_response()
         await record(
@@ -2187,6 +2936,7 @@ def create_app(
             ),
             project=request.state.project,
             route="passthrough",
+            path=request.url.path,
         )
         return StreamingResponse(
             relay(upstream),
@@ -2203,8 +2953,12 @@ def create_app(
     app.state.upstream_root_for = root_for
     app.state.upstream_headers_for = headers_for
     app.state.remember_limit = remember_limit
+    app.state.remember_transport_failure = remember_transport_failure
+    app.state.unsupported_wire = unsupported_wire
     app.state.route_context = route_context
     app.state.retry_target = retry_target
+    app.state.budget_disallows_failover = budget_disallows_failover
+    app.state.clear_budget_context = clear_budget_context
 
     anthropic_adapter.register_routes(
         app,

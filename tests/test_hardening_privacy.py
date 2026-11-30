@@ -263,6 +263,7 @@ EXPECTED_COLUMNS = (
     "failure_type",
     "router_mode",
     "route",
+    "path",
 )
 
 # Every column whose declared SQL type can hold text, and the single thing allowed
@@ -375,6 +376,13 @@ TEXT_COLUMN_ALLOW_LIST = {
     "route": (
         "the proxy's own route label, store.sanitize_route: one of "
         "store.ROUTE_VALUES or NULL, never a request path or header"
+    ),
+    # The relayed path of a passthrough row (and nothing else): admitted by
+    # shape, store.sanitize_path keeps an absolute RFC 3986 path and NULLs
+    # everything else, so a query string, header or body can never be stored.
+    "path": (
+        "the passthrough route's own relayed path, store.sanitize_path: a bare "
+        "absolute path or NULL, never a query string, header or body"
     ),
 }
 
